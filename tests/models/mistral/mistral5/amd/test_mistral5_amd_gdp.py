@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Focused tests for the ROCm Mistral 5 Gated DeltaProduct path."""
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
 from vllm.models.mistral.mistral5.amd import gdp
 from vllm.platforms import current_platform
+from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_offsets
 
 needs_rocm = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="requires ROCm Triton kernels"
@@ -173,3 +176,78 @@ def test_decode_updates_padded_pool(
     torch.testing.assert_close(backing, expected, atol=2e-3, rtol=1e-2)
     torch.testing.assert_close(backing[1::2], original[1::2], atol=0, rtol=0)
     torch.testing.assert_close(backing[0], original[0], atol=0, rtol=0)
+
+
+@needs_rocm
+@pytest.mark.parametrize("lengths", [[1, 67, 300], [8192]])
+@torch.inference_mode()
+def test_gfx950_prefill_matches_triton(lengths: list[int]) -> None:
+    """The FlyDSL prefill must reproduce causal_conv1d_fn + FLA bit for bit."""
+    from vllm.models.mistral.mistral5.amd.gdp_prefill_gfx950 import (
+        gdp_prefill_gfx950,
+        gdp_prefill_gfx950_supported,
+    )
+
+    torch.manual_seed(0)
+    heads, n, tokens = 24, len(lengths), sum(lengths)
+    conv_dim = heads * 704
+    starts = torch.tensor(
+        [0, *itertools.accumulate(lengths)], device="cuda", dtype=torch.int32
+    )
+    # A slice of a wider projection gives the model's non-dense token stride.
+    x = torch.randn(tokens, conv_dim + 64, device="cuda", dtype=torch.bfloat16)
+    x = x[:, :conv_dim]
+    weight = 0.5 * torch.randn(conv_dim, 4, device="cuda", dtype=torch.bfloat16)
+    slots = torch.arange(1, 2 * n, 2, device="cuda", dtype=torch.int32)
+    has_state = torch.arange(n, device="cuda") % 2 == 0
+    conv_state = torch.randn(
+        2 * n + 1, conv_dim, 3, device="cuda", dtype=torch.bfloat16
+    )
+    ssm_state = 0.05 * torch.randn(2 * n + 1, heads, 64, 128, device="cuda")
+    g = -0.4 * F.softplus(torch.randn(tokens, heads, device="cuda"))
+    beta = torch.randn(tokens, heads, 3, device="cuda").sigmoid()
+
+    expected_conv, expected_ssm = conv_state.clone(), ssm_state.clone()
+    mixed = causal_conv1d_fn(
+        x.transpose(0, 1),
+        weight,
+        bias=None,
+        conv_states=expected_conv,
+        query_start_loc=starts,
+        cache_indices=slots,
+        has_initial_state=has_state,
+    ).transpose(0, 1)
+    q, k, v = mixed.split([heads * 128, heads * 384, heads * 192], dim=-1)
+    initial_state = expected_ssm[slots].masked_fill(~has_state[:, None, None, None], 0)
+    expected, final_state = gdp.gated_delta_net_prefill(
+        q.unflatten(-1, (heads, 128)),
+        k.unflatten(-1, (heads, 3, 128)),
+        v.unflatten(-1, (heads, 3, 64)),
+        g,
+        beta,
+        initial_state,
+        starts,
+        query_lens_cpu=lengths,
+    )
+    expected_ssm[slots] = final_state
+
+    output = torch.empty(tokens, heads, 64, device="cuda", dtype=torch.bfloat16)
+    assert gdp_prefill_gfx950_supported(x, weight, conv_state, ssm_state, output)
+    step_starts, chunk_indices = gdp._prefill_chunks(starts, 3, lengths)
+    gdp_prefill_gfx950(
+        x,
+        weight,
+        conv_state,
+        g,
+        beta,
+        ssm_state,
+        slots,
+        has_state,
+        output,
+        step_starts,
+        chunk_indices,
+        prepare_chunk_offsets(step_starts, 64),
+    )
+    assert torch.equal(output, expected)
+    assert torch.equal(ssm_state, expected_ssm)
+    assert torch.equal(conv_state, expected_conv)

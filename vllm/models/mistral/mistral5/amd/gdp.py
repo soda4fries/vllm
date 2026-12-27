@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
@@ -34,6 +35,7 @@ from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
 )
+from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_offsets
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
@@ -218,6 +220,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.num_v_heads = config.linear_num_value_heads
         self.local_k_heads = num_key_heads // self.tp_size
         self.local_v_heads = self.num_v_heads // self.tp_size
+        # Prefill-only batches with this head geometry run the FlyDSL kernel.
+        self.gfx950_prefill = None
+        if (
+            self.local_k_heads == self.local_v_heads == 24
+            and (self.head_k_dim, self.head_v_dim) == (128, 64)
+            and (self.num_householder, self.conv_kernel_size) == (3, 4)
+            and FLA_CHUNK_SIZE == 64
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx950
+
+            self.gfx950_prefill = gdp_prefill_gfx950
 
         self.q_dim = num_key_heads * self.head_k_dim
         self.k_dim = self.q_dim * self.num_householder
@@ -401,6 +415,17 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         conv_state, conv_weight = self._conv_state_and_weight()
         num_decodes = metadata.num_decode_tokens
+        if (
+            self.gfx950_prefill is not None
+            and not num_decodes
+            and self.gfx950_prefill.gdp_prefill_gfx950_supported(
+                mixed_qkv, conv_weight, conv_state, self.kv_cache[1], output
+            )
+        ):
+            self._prefill_gfx950(
+                metadata, mixed_qkv, gate_logits, output, conv_state, conv_weight
+            )
+            return
         separate_conv = metadata.convolve_decodes_separately
         first_conv = num_decodes if separate_conv else 0
         mixed_conv = causal_conv1d_fn(
@@ -454,6 +479,49 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output[num_decodes:prefill_end] = result
         ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)
         output[prefill_end:].zero_()
+
+    def _prefill_gfx950(
+        self,
+        metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        gate_logits: torch.Tensor,
+        output: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+    ) -> None:
+        """Prefill-only batch: conv1d and the chunked GDP in two FlyDSL kernels."""
+        prefill_slots = metadata.prefill_state_indices
+        prefill_starts = metadata.prefill_query_start_loc
+        has_state = metadata.prefill_has_initial_state
+        assert prefill_slots is not None and prefill_starts is not None
+        assert has_state is not None
+        assert metadata.non_spec_query_lens_cpu is not None
+        # Trailing zero-length graph padding owns no state pool slot.
+        if prefill_slots.size(0) != metadata.num_prefills:
+            prefill_slots = prefill_slots[: metadata.num_prefills]
+            prefill_starts = prefill_starts[: metadata.num_prefills + 1]
+            has_state = has_state[: metadata.num_prefills]
+        step_starts, chunk_indices = _prefill_chunks(
+            prefill_starts, self.num_householder, metadata.non_spec_query_lens_cpu
+        )
+        end = metadata.num_prefill_tokens
+        g, beta = self._gates(gate_logits[:end])
+        assert self.gfx950_prefill is not None
+        self.gfx950_prefill.gdp_prefill_gfx950(
+            mixed_qkv[:end],
+            conv_weight,
+            conv_state,
+            g,
+            beta,
+            self.kv_cache[1],
+            prefill_slots,
+            has_state,
+            output[:end],
+            step_starts,
+            chunk_indices,
+            prepare_chunk_offsets(step_starts, FLA_CHUNK_SIZE),
+        )
+        output[end:].zero_()
 
     def _forward_core(
         self, mixed_qkv: torch.Tensor, gate_logits: torch.Tensor, output: torch.Tensor
