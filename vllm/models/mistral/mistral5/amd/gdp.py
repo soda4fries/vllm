@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
@@ -263,6 +264,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         for parameter in (self.dt_bias, self.A_log, self.o_norm.weight):
             set_weight_attrs(parameter, {"weight_loader": sharded_weight_loader(0)})
 
+        self.gfx1151_prefill = None
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1151
+
+            if (
+                on_gfx1151()
+                and (self.head_k_dim, self.head_v_dim, self.num_householder)
+                == (128, 64, 3)
+                and self.local_k_heads == self.local_v_heads
+            ):
+                from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx1151
+
+                self.gfx1151_prefill = gdp_prefill_gfx1151
+
         static_context = vllm_config.compilation_config.static_forward_context
         if prefix in static_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -401,6 +416,28 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         conv_state, conv_weight = self._conv_state_and_weight()
         num_decodes = metadata.num_decode_tokens
+        if (
+            self.gfx1151_prefill is not None
+            and not num_decodes
+            and not metadata.num_spec_decodes
+        ):
+            n = metadata.num_prefills
+            end = metadata.num_prefill_tokens
+            g, beta = self._gates(gate_logits[:end])
+            if self.gfx1151_prefill.try_gdp_conv_prefill(
+                mixed_qkv[:end],
+                conv_weight,
+                conv_state,
+                g,
+                beta,
+                self.kv_cache[1],
+                prefill_slots[:n],
+                has_state[:n],
+                prefill_starts[: n + 1],
+                output[:end],
+            ):
+                output[end:].zero_()
+                return
         separate_conv = metadata.convolve_decodes_separately
         first_conv = num_decodes if separate_conv else 0
         mixed_conv = causal_conv1d_fn(
@@ -439,18 +476,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             mixed_conv[num_decodes - first_conv : prefill_end - first_conv]
         )
         g, beta = self._gates(gate_logits[num_decodes:prefill_end])
-        assert metadata.non_spec_query_lens_cpu is not None
-        result, final_state = gated_delta_net_prefill(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state,
-            prefill_starts,
-            query_lens_cpu=metadata.non_spec_query_lens_cpu,
-            first_prefill=metadata.num_decodes,
-        )
+        args = (q, k, v, g, beta, initial_state, prefill_starts)
+        if self.gfx1151_prefill is not None and (
+            self.gfx1151_prefill.can_use_gdp_prefill(*args)
+        ):
+            result, final_state = self.gfx1151_prefill.gdp_prefill(*args)
+        else:
+            assert metadata.non_spec_query_lens_cpu is not None
+            result, final_state = gated_delta_net_prefill(
+                *args,
+                query_lens_cpu=metadata.non_spec_query_lens_cpu,
+                first_prefill=metadata.num_decodes,
+            )
         output[num_decodes:prefill_end] = result
         ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)
         output[prefill_end:].zero_()
