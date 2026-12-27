@@ -367,3 +367,164 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
         tp_actual.append(actual)
         tp_expected.append(expected)
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
+
+
+requires_gfx950 = pytest.mark.skipif(
+    not RocmTritonMxfp4Mxfp8Experts._supports_current_device(),
+    reason="FlyDSL MXFP4 experts require ROCm gfx950",
+)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("intermediate", [2048, 4096])
+def test_flydsl_experts_selected_for_measured_shape(intermediate):
+    from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx950 import (
+        MistralFlydslMxfp4Experts,
+    )
+
+    moe = replace(
+        _clamped_moe_config(hidden=768, intermediate=intermediate),
+        num_experts=512,
+        num_local_experts=512,
+        num_logical_experts=512,
+        experts_per_token=10,
+    )
+    method = MistralMxfp4Mxfp8MoEMethod(moe)
+    assert method.mxfp4_backend == BACKEND
+    flydsl = intermediate == 4096
+    expected = MistralFlydslMxfp4Experts if flydsl else RocmTritonMxfp4Mxfp8Experts
+    assert method.experts_cls is expected
+
+
+@pytest.fixture(scope="module")
+def nano_tp1_experts():
+    torch.manual_seed(0)
+
+    def packed(n, k):
+        w = torch.randint(256, (512, n, k // 2), dtype=torch.uint8, device="cuda")
+        s = torch.randint(119, 124, (512, n, k // 32), dtype=torch.uint8, device="cuda")
+        return w, s
+
+    w1, s1 = packed(4096, 768)
+    w2, s2 = packed(768, 4096)
+    return w1, s1, w2, s2
+
+
+def _triton_experts(x, w1, s1, w2, s2, ids, weights, shuffled=False):
+    """Triton output and its per-route FP32 GEMM2 rows."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
+        fused_mxfp4_experts,
+    )
+
+    routes = ids.numel()
+    out = torch.empty_like(x)
+    ws13 = x.new_empty(routes, w1.shape[1])
+    ws2 = x.new_empty(routes, 2 * x.shape[1])
+    fused_mxfp4_experts(
+        out, x, w1, s1, w2, s2, ids, weights, ws13, ws2, 16.0, shuffled=shuffled
+    )
+    return out, ws2.view(torch.float32).view(*ids.shape, -1)
+
+
+def _routes(tokens, skewed):
+    if skewed:
+        # Every token on the same ten experts: blocks of 64 rows, one masked token.
+        ids = torch.arange(10, device="cuda", dtype=torch.int32).repeat(tokens, 1)
+        ids[-1] = -1
+    else:
+        ids = torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
+        ids[0, -1] = -1
+    weights = torch.rand(tokens, 10, device="cuda").softmax(-1)
+    return ids, weights.masked_fill(ids < 0, 0.0)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("skewed", [False, True])
+@pytest.mark.parametrize("tokens", [1, 4, 64, 160])
+def test_triton_experts_on_preshuffled_weights_match_raw(
+    nano_tp1_experts, tokens, skewed
+):
+    """Decode batches of the FlyDSL experts read the same weights the Triton way."""
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
+        preshuffle_expert_weights,
+    )
+
+    shuffled = preshuffle_expert_weights(*nano_tp1_experts)
+    x = torch.randn(tokens, 768, device="cuda", dtype=torch.bfloat16)
+    ids, weights = _routes(tokens, skewed)
+    expected, _ = _triton_experts(x, *nano_tp1_experts, ids, weights)
+    actual, _ = _triton_experts(x, *shuffled, ids, weights, shuffled=True)
+    assert torch.equal(actual, expected)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("skewed", [False, True])
+@pytest.mark.parametrize("tokens", [161, 1024, 4097])
+def test_flydsl_prefill_matches_triton(nano_tp1_experts, tokens, skewed):
+    """FlyDSL reproduces the Triton routes bit for bit and sums them in torch order."""
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
+        fused_mxfp4_experts_prefill,
+        preshuffle_expert_weights,
+    )
+
+    shuffled = preshuffle_expert_weights(*nano_tp1_experts)
+    # Gate values on both sides of the activation's identity range.
+    scale = torch.logspace(-2, 1, tokens, device="cuda")[:, None]
+    x = (torch.randn(tokens, 768, device="cuda") * scale).bfloat16()
+    ids, weights = _routes(tokens, skewed)
+    _, down = _triton_experts(x, *nano_tp1_experts, ids, weights)
+    expected = down.sum(dim=1).bfloat16()
+
+    out = torch.full_like(x, float("nan"))
+    fused_mxfp4_experts_prefill(out, x, *shuffled, ids, weights)
+    assert torch.equal(out, expected)
+    # Replays read the routes of the current batch.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_mxfp4_experts_prefill(out, x, *shuffled, ids, weights)
+    ids.copy_(ids.flip(0))
+    weights.copy_(weights.flip(0))
+    out.fill_(float("nan"))
+    graph.replay()
+    _, down = _triton_experts(x, *nano_tp1_experts, ids, weights)
+    assert torch.equal(out, down.sum(dim=1).bfloat16())
+
+
+@requires_gfx950
+def test_flydsl_activation_keeps_fp8_codes():
+    """Every BF16 gate value gives the FP8 codes and block scale of the tanh formula."""
+    from vllm.models.mistral.mistral5.amd import mxfp4_prefill_gfx950 as flydsl
+
+    def round8(v):
+        return (65536 * v.double() - (65535 * v).double()).float()
+
+    def scale_exponent(s):
+        return (
+            torch.frexp((s / 224).clamp_min(2.0**-126).double())[1]
+            - (torch.frexp(s / 224)[0] == 0.5).int()
+        )
+
+    def codes(s):
+        # The value's own block scale and every larger one that keeps it above zero.
+        v = s.double() * torch.exp2(-scale_exponent(s) - torch.arange(20.0)[:, None])
+        step = torch.exp2((torch.frexp(v)[1] - 1).clamp_min(-6) - 3.0)
+        return torch.round(v / step) * step
+
+    bits = torch.arange(0x4281, dtype=torch.int32)  # 0 to 64, where the clamp is flat
+    g = bits.short().view(torch.bfloat16).float()
+    g = g[g > 2.0**-50]
+    expected = (16 * torch.tanh(g / 16)).bfloat16().float().square().bfloat16().float()
+
+    y = g / 64
+    r = torch.full_like(y, flydsl.RELU2_POLY[-1])
+    for a in flydsl.RELU2_POLY[-2::-1]:
+        r = (r.double() * y.double() + a).float()
+    full = (16 * round8((r * y).clamp(0, 1))).square().bfloat16().float()
+
+    quarter = (g / 2).square()
+    small = quarter.view(torch.int32) <= flydsl.IDENTITY_MAX
+    identity = 4 * quarter.bfloat16().float()
+    assert g[small].max() == 1.453125
+    for got, where in ((full, slice(None)), (identity, small)):
+        assert torch.equal(codes(got[where]), codes(expected[where]))
+        assert torch.equal(scale_exponent(got[where]), scale_exponent(expected[where]))

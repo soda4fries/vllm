@@ -9,8 +9,12 @@ from weakref import WeakMethod
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
+    RocmTritonMxfp4Mxfp8Experts,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
@@ -99,9 +103,25 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
         super().__init__(moe, activation_key=kMxfp8Dynamic)
 
     def _select_backend(self):
-        return select_mxfp4_moe_backend(
+        backend, experts = select_mxfp4_moe_backend(
             self.moe, activation_key=kMxfp8Dynamic, require_native_activation=True
         )
+        moe = self.moe
+        shape = (moe.num_experts, moe.hidden_dim, moe.intermediate_size_per_partition)
+        if (
+            experts is RocmTritonMxfp4Mxfp8Experts
+            and moe.moe_backend == "auto"
+            and not envs.VLLM_BATCH_INVARIANT
+            and shape == (512, 768, 4096)
+            and moe.experts_per_token == 10
+            and moe.activation_clamped_relu2_limit == 16.0
+        ):
+            from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx950 import (
+                MistralFlydslMxfp4Experts,
+            )
+
+            experts = MistralFlydslMxfp4Experts
+        return backend, experts
 
     @property
     def supports_eplb(self) -> bool:

@@ -30,6 +30,20 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
+@triton.jit
+def _load_shuffled(W, S, row, k, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    # AITER packs 16 rows of FP4 bytes and 32 rows of E8M0 scales per tile.
+    wr = row // 16 + tl.arange(0, BN // 16)
+    wc = k * (BK * 8) + tl.arange(0, BK * 8)
+    w = tl.load(W + wr[:, None] * (K * 8) + wc[None, :])
+    w = w.reshape(BN // 16, BK // 32, 16, 16).permute(0, 2, 1, 3)
+    sr = row // 32 + tl.arange(0, BN // 32)
+    sc = k * BK + tl.arange(0, BK)
+    s = tl.load(S + sr[:, None] * K + sc[None, :])
+    s = s.reshape(BN // 32, BK // 256, 4, 16, 2, 2).permute(0, 5, 3, 1, 4, 2)
+    return w.reshape(BN, BK // 2), s.reshape(BN, BK // 32)
+
+
 @triton.jit(do_not_specialize=["NUM_ROUTES"])
 def _expert_gemm(
     A,
@@ -53,6 +67,7 @@ def _expert_gemm(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    SHUFFLED: tl.constexpr,
 ):
     pm, pn = tl.program_id(0), tl.program_id(1)
     if pm * BM >= tl.load(NUM_PADDED):
@@ -81,16 +96,20 @@ def _expert_gemm(
             live[:, None] & (ks[None, :] < K // 32),
             other=127,
         )
-        w = tl.load(
-            W + wr[:, None] * (K // 2) + kw[None, :],
-            (n[:, None] < N) & (kw[None, :] < K // 2),
-            other=0,
-        )
-        w_s = tl.load(
-            W_SCALE + wr[:, None] * (K // 32) + ks[None, :],
-            (n[:, None] < N) & (ks[None, :] < K // 32),
-            other=127,
-        )
+        if SHUFFLED:
+            # Preshuffled weights come in whole tiles.
+            w, w_s = _load_shuffled(W, W_SCALE, e * N + pn * BN, k, K, BN, BK)
+        else:
+            w = tl.load(
+                W + wr[:, None] * (K // 2) + kw[None, :],
+                (n[:, None] < N) & (kw[None, :] < K // 2),
+                other=0,
+            )
+            w_s = tl.load(
+                W_SCALE + wr[:, None] * (K // 32) + ks[None, :],
+                (n[:, None] < N) & (ks[None, :] < K // 32),
+                other=127,
+            )
         acc = tl.dot_scaled(a, a_s, "e4m3", w.T, w_s, "e2m1", acc=acc)
 
     if APPLY_WEIGHTS:
@@ -161,8 +180,12 @@ def fused_mxfp4_experts(
     workspace13: torch.Tensor,
     workspace2: torch.Tensor,
     clamp_scale: float,
+    shuffled: bool = False,
 ) -> None:
-    """Run one TP shard. Only the caller reduces across TP ranks."""
+    """Run one TP shard. Only the caller reduces across TP ranks.
+
+    `shuffled` weights are in AITER's (16, 16) layout with shuffled scales.
+    """
     tokens, hidden = x.shape
     num_experts, intermediate, _ = w1.shape
     if not tokens:
@@ -182,7 +205,7 @@ def fused_mxfp4_experts(
     def gemm(a, w, scale, out, a_div, apply_weights):
         q, a_scale = mxfp8_e4m3_quantize(a.contiguous())
         n, k = out.size(1), a.size(1)
-        block_n, block_k = 64, 128
+        block_n, block_k = 64, 256 if shuffled else 128
         _expert_gemm[(expert_ids.numel(), triton.cdiv(n, block_n))](
             q.view(torch.uint8),
             a_scale.view(torch.uint8),
@@ -204,6 +227,7 @@ def fused_mxfp4_experts(
             block_m,
             block_n,
             block_k,
+            shuffled,
             num_warps=4,
         )
 
