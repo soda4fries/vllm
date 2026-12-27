@@ -89,30 +89,31 @@ def test_rdna_mxfp8_expand_matches_dequant():
 
 @pytest.mark.parametrize("n,k", SHAPES)
 @pytest.mark.parametrize("bias", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 2, 4, 5, 8, 16])
+@pytest.mark.parametrize("num_tokens", [1, 2, 4, 5, 8, 16, 17, 24, 25, 32, 48])
 @torch.inference_mode()
-def test_rdna_mxfp8_gemv_matches_reference(n, k, bias, num_tokens):
+def test_rdna_mxfp8_flydsl_matches_reference(n, k, bias, num_tokens):
     torch.manual_seed(0)
     layer = _make_layer(n, k, bias)
     x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
     _assert_close_to_fp32(_run(RdnaMxfp8LinearKernel, layer, x), x, layer)
 
 
+@pytest.mark.parametrize("num_tokens", [4, 32])
 @torch.inference_mode()
-def test_rdna_mxfp8_gemv_extreme_scales():
+def test_rdna_mxfp8_flydsl_extreme_scales(num_tokens):
     """Blocks with E8M0 scales below 10 take the exact decode path."""
     torch.manual_seed(0)
     layer = _make_layer(512, 4096, bias=False)
     layer.weight_scale.data[:, ::3] = torch.randint(
         0, 10, layer.weight_scale[:, ::3].shape, device="cuda", dtype=torch.uint8
     )
-    x = torch.randn(4, 4096, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(num_tokens, 4096, device="cuda", dtype=torch.bfloat16)
     _assert_close_to_fp32(_run(RdnaMxfp8LinearKernel, layer, x), x, layer)
 
 
 @pytest.mark.parametrize("n,k", SHAPES)
 @pytest.mark.parametrize("bias", [False, True])
-@pytest.mark.parametrize("num_tokens", [17, 64, 300])
+@pytest.mark.parametrize("num_tokens", [49, 300])
 @torch.inference_mode()
 def test_rdna_mxfp8_expanded_matches_emulation(n, k, bias, num_tokens):
     torch.manual_seed(0)

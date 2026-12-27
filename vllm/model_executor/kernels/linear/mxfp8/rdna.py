@@ -3,8 +3,9 @@
 """MXFP8 linear for gfx1151 with BF16 activations and FP32 accumulation.
 
 Weights stay in E4M3 with E8M0 block scales. Decode-sized inputs run a FlyDSL
-GEMV that expands the weights in registers. Larger inputs expand the weights
-to BF16 once per call and run a dense BF16 GEMM.
+GEMV that expands the weights in registers, inputs of up to 48 rows a FlyDSL
+WMMA kernel that expands them in LDS. Larger inputs expand the weights to BF16
+once per call and run a dense BF16 GEMM.
 """
 
 import importlib.util
@@ -25,6 +26,7 @@ from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _EXPAND_BLOCK = 1024
 _GEMV_MAX_ROWS = 16
+_WMMA_MAX_ROWS = 48
 
 
 @triton.jit
@@ -74,6 +76,10 @@ def _rdna_mxfp8_linear(
         from .rdna_flydsl import flydsl_mxfp8_gemv
 
         return flydsl_mxfp8_gemv(x, weight, scales, bias)
+    if m <= _WMMA_MAX_ROWS and n % 16 == 0:
+        from .rdna_wmma import flydsl_mxfp8_wmma
+
+        return flydsl_mxfp8_wmma(x, weight, scales, bias)
     return torch.nn.functional.linear(x, _expand(weight, scales), bias)
 
 
