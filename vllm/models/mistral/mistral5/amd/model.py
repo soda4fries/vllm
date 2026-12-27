@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -334,6 +335,75 @@ class Mistral5DecoderLayer(nn.Module):
             update = self.mlp(ffn_input)
         return self.ffn_wide_residual.write(residual_streams, update)
 
+    def forward_fused(
+        self,
+        positions: torch.Tensor,
+        residual_streams: torch.Tensor,
+        pending: tuple[WideResidualConnection, torch.Tensor, torch.Tensor | None]
+        | None,
+    ) -> tuple[
+        torch.Tensor, tuple[WideResidualConnection, torch.Tensor, torch.Tensor | None]
+    ]:
+        """`forward` with each write fused into the read after it.
+
+        `pending` is the previous layer's unwritten (writer, update, extra);
+        the returned one is this layer's, written by the next reader.
+        """
+        attn = self.attention_wide_residual
+        moe = self.mlp if isinstance(self.mlp, MistralLatentMoE) else None
+        shortcut = normed_bf16 = None
+        if pending is None:
+            norm = self.input_layernorm
+            residual_streams, normed = torch.ops.vllm.mistral5_wide_init_read_norm(
+                residual_streams, attn.read_logit, norm.weight, norm.variance_epsilon
+            )
+        else:
+            writer, update, extra = pending
+            # The sparse indexer reads the BF16 row, which only the pair kernel
+            # stores next to the quantized one.
+            quantize_qkv = moe is not None and isinstance(
+                self.self_attn, MistralSparseMQAAttention
+            )
+            residual_streams, normed, normed_bf16, shortcut = writer.write_read_norm(
+                residual_streams,
+                update,
+                extra,
+                attn,
+                self.input_layernorm,
+                shortcut=None if moe is None else moe.shortcut_wide_residual,
+                shortcut_norm=None if moe is None else moe.shortcut_norm,
+                consumer=self.self_attn.qkv_proj if quantize_qkv else None,
+            )
+
+        if isinstance(self.self_attn, MistralGDPAttention):
+            update = self.self_attn(positions, normed)
+        else:
+            update = self.self_attn(
+                normed,
+                normed_hidden_states=normed if normed_bf16 is None else normed_bf16,
+            )
+        mlp = self.mlp
+        if mlp is None:
+            return residual_streams, (attn, update, None)
+
+        ffn = self.ffn_wide_residual
+        assert ffn is not None and self.post_attention_layernorm is not None
+        dense = mlp.shared_experts if isinstance(mlp, MistralLatentMoE) else mlp
+        residual_streams, ffn_input, _, _ = attn.write_read_norm(
+            residual_streams,
+            update,
+            None,
+            ffn,
+            self.post_attention_layernorm,
+            consumer=dense.w1,
+            ffn=True,
+        )
+        if moe is None:
+            return residual_streams, (ffn, mlp(ffn_input), None)
+        assert shortcut is not None
+        routed, shared = moe(ffn_input, shortcut, shortcut)
+        return residual_streams, (ffn, routed, shared)
+
 
 @support_torch_compile
 class Mistral5Model(nn.Module):
@@ -393,6 +463,21 @@ class Mistral5Model(nn.Module):
             )
         )
 
+        # The fused kernels are built for three BF16 streams of width 3072 and
+        # a first layer without a MoE shortcut read.
+        self.fused_wide_residual = (
+            rocm_aiter_ops.is_enabled()
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and not self.residual_in_fp32
+            and self.num_residual_streams == 3
+            and config.hidden_size == 3072
+            and not self.layer_specs[0].is_moe
+        )
+        if self.fused_wide_residual:
+            from vllm.models.mistral.mistral5.amd import (  # noqa: F401
+                wide_residual_flydsl_gfx950,
+            )
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -409,6 +494,8 @@ class Mistral5Model(nn.Module):
             else:
                 assert input_ids is not None
                 hidden_states = self.embed_input_ids(input_ids)
+            if self.fused_wide_residual:
+                return self._forward_fused(positions, hidden_states)
             if self.residual_in_fp32:
                 hidden_states = hidden_states.float()
             residual_streams = hidden_states.repeat(1, self.num_residual_streams)
@@ -423,6 +510,27 @@ class Mistral5Model(nn.Module):
             return IntermediateTensors({"hidden_states": residual_streams})
 
         return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+
+    def _forward_fused(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        pending = None
+        for idx in range(self.start_layer, self.end_layer):
+            layer = cast(Mistral5DecoderLayer, self.layers[idx])
+            hidden_states, pending = layer.forward_fused(
+                positions, hidden_states, pending
+            )
+        assert pending is not None
+        writer, update, extra = pending
+        _, out, _, _ = writer.write_read_norm(
+            hidden_states,
+            update,
+            extra,
+            self.wide_residual_readout,
+            self.norm,
+            final=True,
+        )
+        return out
 
 
 class Mistral5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):

@@ -5,7 +5,12 @@
 import torch
 from torch import nn
 
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
 
 class WideResidualReadout(nn.Module):
@@ -48,3 +53,55 @@ class WideResidualConnection(WideResidualReadout):
             update.to(residuals.dtype).unsqueeze(-2),
             write,
         ).flatten(-2)
+
+    def write_read_norm(
+        self,
+        streams: torch.Tensor,
+        update: torch.Tensor,
+        extra: torch.Tensor | None,
+        reader: WideResidualReadout,
+        norm: RMSNorm,
+        *,
+        shortcut: WideResidualReadout | None = None,
+        shortcut_norm: RMSNorm | None = None,
+        consumer: nn.Module | None = None,
+        ffn: bool = False,
+        final: bool = False,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | QuantizedActivation,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Write `update` (+ `extra`), then read and normalize for the next sublayer.
+
+        Runs `wide_residual_flydsl_gfx950`. Returns the new streams, the input
+        of `consumer` (MXFP8-quantized when it takes that), and, with a
+        `shortcut` reader, the BF16 first read and the normed shortcut read.
+        """
+        quant = consumer is not None and get_input_quant_key(consumer) == kMxfp8Dynamic
+        outputs = torch.ops.vllm.mistral5_wide_write_read_norm(
+            streams,
+            update,
+            extra,
+            self.write_logit,
+            self.retention_logit,
+            reader.read_logit,
+            norm.weight,
+            self.max_forget,
+            norm.variance_epsilon,
+            None if shortcut is None else shortcut.read_logit,
+            None if shortcut_norm is None else shortcut_norm.weight,
+            quant,
+            ffn,
+            final,
+        )
+        activation = outputs[1]
+        if quant:
+            q, scale = outputs[-2:]
+            activation = QuantizedActivation(
+                q, scale, torch.bfloat16, q.shape, kMxfp8Dynamic
+            )
+        if shortcut is None:
+            return outputs[0], activation, None, None
+        return outputs[0], activation, outputs[1], outputs[2]
