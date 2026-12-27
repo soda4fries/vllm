@@ -250,6 +250,7 @@ def run_mixed_prefill_decode_warmup(
     spread_prefills: bool = False,
     num_decode_reqs: int = 1,
     decode_prompt_len: int = 2,
+    allow_short_prefill: bool = False,
 ) -> bool:
     """Run a V2 mixed prefill+decode step through normal scheduler inputs,
     requesting prompt_logprobs on the prefill requests.
@@ -319,7 +320,9 @@ def run_mixed_prefill_decode_warmup(
             num_tokens,
             model_runner.max_num_tokens - num_warmup_reqs * num_draft_slots,
         )
-    if num_tokens < 3 or num_tokens <= decode_scheduled_tokens:
+    if num_tokens <= decode_scheduled_tokens:
+        return False
+    if num_tokens < 3 and (with_decode or not allow_short_prefill):
         return False
 
     decode_req_ids = [f"{req_id_prefix}_decode_{i}_" for i in range(num_decode_reqs)]
@@ -797,6 +800,69 @@ def _warmup_mistral_mtp(
     )
 
 
+def _strix_drain_steps(depth: int) -> list[tuple[list[int], list[bool]]]:
+    """Greedy Strix TP1. Exercise draft rows and both full and partial verify."""
+    steps = []
+    # c1 MTP3 needs the four verification rows and short eager paths.
+    # c16 MTP1 also sees odd widths when a request has no draft.
+    for n in range(16 if depth == 1 else 4, 0, -1):
+        indices = list(range(n))
+        if depth == 1:
+            steps.append((indices, [True] * n))
+            if n > 1:
+                steps.append((indices, [True] * (n - 1) + [False]))
+        steps.append((indices, [False] * n))
+    return steps
+
+
+def _strix_prefill_warmup(model_runner, worker_execute_model, worker_sample_tokens):
+    """Prime the indexer and replay the evidence clients before readiness."""
+    from vllm.v1.attention.backends.mla.indexer import (
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+    )
+
+    # Leading decodes can shift the int32 sequence lengths off a 16-byte
+    # boundary. Single prompts miss that key and some chunk slice bounds.
+    _BUILD_PREFILL_CHUNK_METADATA_KERNEL.warmup(model_runner.vllm_config)
+    depth = model_runner.vllm_config.num_scheduled_spec_tokens
+    # A batch of M requests takes sorted WMMA. A single M-token prompt
+    # takes grouped W1 GEMV and zskip W2. Each also sees M-specific linear
+    # kernels, so covering just the decode graph buckets misses both.
+    single = model_runner.max_num_reqs
+    # Keep the top pair inside the 8192-token budget including draft slots.
+    # Dense BF16 uses separate aligned/tail keys starting at 2048 and 4096.
+    wide = (2048, 2049, 4096, 4097, 8064, 8177)
+    widths = (*range(1, 49), 49, 128, 389, 513, *wide)
+    if min(
+        model_runner.max_num_tokens - _num_draft_slots(model_runner),
+        model_runner.max_model_len - 1,
+    ) < max(widths):
+        raise RuntimeError("Strix evidence needs the 8K prefill budget")
+    cases = [(single, n) for n in widths]
+    if depth == 1:
+        cases.extend([(1, 129), (2, 512), (15, 1025)])
+    for requests, tokens in cases:
+        # Requesting all the prompt logits matches widths24.py at c16.
+        if not run_mixed_prefill_decode_warmup(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            tokens,
+            num_decode_reqs=requests,
+            prefill_only_fallback=requests == single,
+            allow_short_prefill=True,
+            prompt_logprobs=0 if depth == 1 and tokens <= 32 else None,
+            decode_prompt_len=8,
+        ):
+            raise RuntimeError(f"Strix warm-up skipped batch {requests}/{tokens}")
+    logger.info(
+        "Strix evidence warm-up completed %d prefill steps, single M1-48, "
+        "wide aligned and tail through M%d",
+        len(cases),
+        max(widths),
+    )
+
+
 def _warmup_kernels(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -817,6 +883,26 @@ def _warmup_kernels(
     num_decode_steps = 1
     if not model_runner.is_pooling_model:
         num_decode_steps = 5 if num_spec_steps > 0 else 3
+    drain = []
+    strix_prefill = False
+    if envs.VLLM_ROCM_ML5_GFX1151_EVIDENCE_WARMUP and (
+        (greedy and num_spec_steps in (1, 3))
+        or (not greedy and model_runner.speculative_config is None)
+    ):
+        from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
+
+        # MTP runs two passes. AR controls only run the first one.
+        strix_prefill = (
+            GFX1151
+            and model_runner.vllm_config.parallel_config.world_size_across_dp == 1
+        )
+        if strix_prefill and greedy:
+            if envs.VLLM_ROCM_ML5_RDNA_DRAFT_EXACT:
+                from vllm.models.mistral.mistral_large5.amd import rdna_draft_exact
+
+                rdna_draft_exact.warmup(model_runner.device)
+            drain = _strix_drain_steps(num_spec_steps)
+            num_decode_steps += len(drain)
     # Size the block allocation for the worst case: every request advancing
     # decode_query_len tokens on every decode step.
     decode_len = prompt_len + num_decode_steps * decode_query_len
@@ -859,6 +945,8 @@ def _warmup_kernels(
         num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
         blocks.ensure(num_reqs, decode_block_counts)
 
+    if drain and len(drain[0][0]) > num_reqs:
+        raise RuntimeError("Insufficient request capacity for Strix evidence warm-up")
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
 
     # SamplingParams exercising all sampling features.
@@ -998,18 +1086,28 @@ def _warmup_kernels(
         elif use_spec_decode:
             decode_steps.append(([0], [False]))
 
+        # Keep the original final, single-request steps (full then no draft).
+        # Insert the descending sweep after the initial full batch.
+        if drain:
+            decode_steps[1:1] = drain
         for step_indices, step_spec_flags in decode_steps:
             _run_decode_step(step_indices, step_spec_flags)
+            if drain:
+                # As in _run_step, wait before recycling UVA staging slots.
+                torch.accelerator.synchronize()
+
+    if drain:
+        logger.info("Strix evidence warm-up completed %d drain steps", len(drain))
 
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
     worker_execute_model(cleanup_output)
+    if model_runner.speculator is not None and greedy:
+        _warmup_mistral_mtp(model_runner, worker_execute_model, worker_sample_tokens)
+    if strix_prefill:
+        _strix_prefill_warmup(model_runner, worker_execute_model, worker_sample_tokens)
     if model_runner.speculator is not None:
-        if greedy:
-            _warmup_mistral_mtp(
-                model_runner, worker_execute_model, worker_sample_tokens
-            )
         # Reset state for drafters that learn across requests.
         model_runner.speculator.reset_state()
     model_runner.kv_connector.set_disabled(False)

@@ -173,9 +173,36 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_INDEXER_PREFILL: Literal["off", "cached", "sampled"] = "off"
     VLLM_ROCM_RDNA_SORTED_PREFILL: bool = False
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
+    VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: bool = False
+    VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: bool = False
+    VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE: bool = False
+    VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: bool = False
+    VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: bool = False
+    VLLM_ROCM_ML5_GFX1151_INT4_WMMA: bool = False
+    VLLM_ROCM_ML5_GFX1151_EVIDENCE_WARMUP: bool = False
+    VLLM_ROCM_ML5_DRAFT_SHORTLIST: bool = False
+    VLLM_ROCM_ML5_MIXED_MAX: str = "off"
+    VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: bool = False
+    VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: bool = False
+    VLLM_ROCM_ML5_GFX1151_EARLY_FORK: bool = False
+    VLLM_ROCM_ML5_GFX1151_DRAFT_PASS: bool = False
+    VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: bool = False
+    VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: bool = False
+    VLLM_ROCM_ML5_GFX1151_RUNNER_UP: bool = False
+    VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: bool = False
+    VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: bool = False
+    VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: bool = False
+    VLLM_ROCM_ML5_GFX1151_TREE4: bool = False
     VLLM_MISTRAL_GFX1201_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: bool = False
+    VLLM_ROCM_ML5_MX8_WIDE_GDP: bool = False
+    VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: int = 0
     VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN: bool = False
+    VLLM_ROCM_RDNA_MX4_W4A16: bool = False
+    VLLM_ROCM_ML5_MX4_WIDE: bool = False
+    VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: int = 0
+    VLLM_ROCM_ML5_MX4_FUSED_RELU2: bool = False
+    VLLM_ROCM_ML5_DRAFT_MX4: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
@@ -211,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_LOSSLESS_PACK: bool = False
+    VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: bool = False
     VLLM_ROCM_GFX1201_PACKED_HEAD: bool = False
     VLLM_ROCM_MXFP8_WMMA: str = "auto"
     VLLM_ROCM_FP8_PADDING: bool = True
@@ -1542,8 +1570,107 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1151_W2_ZSKIP", "0").lower() in ("true", "1")
     ),
+    # gfx1151: bit-identical pipelined twin of the Triton sparse MQA decode
+    # kernel at 1-4 rows (FP8 target layers and the BF16 draft layer).
+    "VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN": lambda: (
+        os.getenv("VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN", "0").lower() in ("true", "1")
+    ),
+    # Eager RDNA MTP draft at 1-4 rows: one launch per RMSNorm and clamped ReLU^2
+    # instead of seven to eleven aten launches, bit for bit.
+    "VLLM_ROCM_ML5_RDNA_DRAFT_EXACT": lambda: (
+        os.getenv("VLLM_ROCM_ML5_RDNA_DRAFT_EXACT", "0").lower() in ("true", "1")
+    ),
+    # gfx1201: run the exact FlyDSL router GEMM below 32 rows as well.
+    "VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE", "0").lower() in ("true", "1")
+    ),
+    # RDNA routed experts reduce straight into the MoE output. Without AITER the
+    # modular kernel otherwise copies the reduced tensor once per layer.
+    "VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS", "0").lower() in ("true", "1")
+    ),
     "VLLM_MISTRAL_GFX1201_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1201_W2_ZSKIP", "0").lower() in ("true", "1")
+    ),
+    # Read losslessly packed E8M0 scales in the gfx1151 routed experts at
+    # 5 <= M <= 48. Bit-exact, about 29 MiB more per MoE layer. Requires
+    # VLLM_MISTRAL_GFX1151_W2_ZSKIP.
+    "VLLM_ROCM_ML5_GFX1151_PACKED_SCALES": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_PACKED_SCALES", "0").lower() in ("true", "1")
+    ),
+    # Bit-exact FlyDSL kernel for asymmetric group-32 INT4 linears (the MTP
+    # proposal head) at 9 <= M <= 16 on gfx1151.
+    "VLLM_ROCM_ML5_GFX1151_INT4_WMMA": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_INT4_WMMA", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_GFX1151_EVIDENCE_WARMUP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_EVIDENCE_WARMUP", "0").lower() in ("true", "1")
+    ),
+    # Pick greedy MTP drafts at one row on gfx1151 from a two-bit shortlist of the
+    # compact INT4 draft head, built at load, about 25 MiB. Outputs do not change.
+    "VLLM_ROCM_ML5_DRAFT_SHORTLIST": lambda: (
+        os.getenv("VLLM_ROCM_ML5_DRAFT_SHORTLIST", "0").lower() in ("true", "1")
+    ),
+    # Strix ML5 only: round dense matrices at load to a map in amd/dense_max.py, "off"
+    # or for example "mx6" (Mixed tier) or "mx6all" (Released tier). Outputs change.
+    "VLLM_ROCM_ML5_MIXED_MAX": lambda: os.getenv("VLLM_ROCM_ML5_MIXED_MAX", "off"),
+    # Bit-exact one-kernel top-10 routing for the ML5 MoE at 17 <= M <= 48 on
+    # gfx1151. Smaller batches already use the fused decode router.
+    "VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH", "0").lower() in ("true", "1")
+    ),
+    # Run ML5 routing and routed experts on a side stream beside the mixer on
+    # gfx1151 TP1 for batches of up to 32 rows. Same kernels and program order;
+    # only the event the experts wait for moves.
+    "VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    # With MOE_OVERLAP, fork before the GDP input projection, which the compiler
+    # otherwise launches first. Same kernels, only the fork event moves.
+    "VLLM_ROCM_ML5_GFX1151_EARLY_FORK": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_EARLY_FORK", "0").lower() in ("true", "1")
+    ),
+    # Take the two best picks of the gfx1151 draft tree from the draft shortlist
+    # instead of the full INT4 head. Requires VLLM_ROCM_ML5_DRAFT_SHORTLIST and
+    # VLLM_ROCM_ML5_GFX1151_TREE4. Outputs do not change.
+    "VLLM_ROCM_ML5_GFX1151_DRAFT_PASS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_DRAFT_PASS", "0").lower() in ("true", "1")
+    ),
+    # Replay the routed experts of the ML5 MTP draft layer beside its attention.
+    "VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    # Stop drafting a lone greedy ML5 MTP3 request when the drafts are weak, and
+    # verify 1 to 4 rows. The host reads the draft scores once per decision.
+    "VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS", "0").lower() in ("true", "1")
+    ),
+    # With ADAPT_ROWS, let the last verify row hold the second-best pick of an
+    # earlier draft when the two were close.
+    "VLLM_ROCM_ML5_GFX1151_RUNNER_UP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_RUNNER_UP", "0").lower() in ("true", "1")
+    ),
+    # Read a lossless BF16 copy of the ML5 FP32 router weights at M <= 4 on
+    # gfx1151. Bit-exact, 3 MiB more per MoE layer.
+    "VLLM_ROCM_ML5_GFX1151_ROUTER_BF16": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_ROUTER_BF16", "0").lower() in ("true", "1")
+    ),
+    # VLLM_ROCM_ML5_GFX1151_PACKED_SCALES for M <= 4. Either switch builds the
+    # shared packed copy.
+    "VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4", "0").lower()
+        in ("true", "1")
+    ),
+    # Write one GDP state per speculative window plus a log of the later rows
+    # instead of one state per row on gfx1151. Bit-exact except for the sign of
+    # NaNs. Has no effect with prefix caching or KV transfer.
+    "VLLM_ROCM_ML5_GFX1151_GDP_STATELOG": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_GDP_STATELOG", "0").lower() in ("true", "1")
+    ),
+    # gfx1151 ML5 MTP3 with one greedy request: the fourth verify row holds
+    # draft 3 or the runner-up of draft 1 or 2, chosen in each window.
+    "VLLM_ROCM_ML5_GFX1151_TREE4": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_TREE4", "0").lower() in ("true", "1")
     ),
     "VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL", "0").lower() in ("true", "1")
@@ -1558,6 +1685,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_GFX950_LARGE_AR": lambda: (
         os.getenv("VLLM_ROCM_GFX950_LARGE_AR", "0").lower() in ("true", "1")
     ),
+    # Packed MX8 GDP input above the decode widths (M > 48): use the
+    # fused short tile or a panelized version of the released BF16 GEMM.
+    # Experimental, default off.
+    "VLLM_ROCM_ML5_MX8_WIDE_GDP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MX8_WIDE_GDP", "0").lower() in ("true", "1")
+    ),
+    # Optional Strix panel cache. Each cached GDP adds 108 MiB at load.
+    "VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS": lambda: int(
+        os.getenv("VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS", "0")
+    ),
     # Enable optional Strix (gfx1151) dynamic-M short dense BF16 and
     # bit-exact fused MXFP8 prefill WMMA projections (1024 <= M < 4096).
     "VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL": lambda: (
@@ -1568,6 +1705,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and dense-FFN down projections for decode rows (1 <= M <= 4).
     "VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN", "0").lower() in ("true", "1")
+    ),
+    # Run weight-only MXFP4 ML5 dense FFN W1/W2 on gfx1151/gfx1201 in the
+    # released RDNA MXFP8 kernel order (bit-equal on the dequantized weight).
+    "VLLM_ROCM_RDNA_MX4_W4A16": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_MX4_W4A16", "0").lower() in ("true", "1")
+    ),
+    # Strix packed MXFP4 Mixed at M >= 2048: expand the GDP input into a BF16
+    # panel and the dense FFN into BF16, then run the released BF16 GEMM.
+    "VLLM_ROCM_ML5_MX4_WIDE": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MX4_WIDE", "0").lower() in ("true", "1")
+    ),
+    # Optional cached GDP panels for the switch above (108 MiB each at load).
+    "VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS": lambda: int(
+        os.getenv("VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS", "0")
+    ),
+    # Strix packed MXFP4 Mixed: one-pass ReLU^2 after W1 at M > 48.
+    "VLLM_ROCM_ML5_MX4_FUSED_RELU2": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MX4_FUSED_RELU2", "0").lower() in ("true", "1")
+    ),
+    # gfx1151 TP1: round four dense ML5 MTP draft matrices to MXFP4
+    # at load and read the 4-bit copy at up to 7 rows. Drafts change, output does
+    # not: the target still verifies every token.
+    "VLLM_ROCM_ML5_DRAFT_MX4": lambda: (
+        os.getenv("VLLM_ROCM_ML5_DRAFT_MX4", "0").lower() in ("true", "1")
     ),
     # Enable optional R9700 dense BF16 projections during plain prefill.
     "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (
@@ -1711,6 +1872,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Retain lossless bf16x12 decode copies on gfx1151 and gfx1201.
     "VLLM_ROCM_LOSSLESS_PACK": lambda: (
         os.getenv("VLLM_ROCM_LOSSLESS_PACK", "0").lower() in ("true", "1")
+    ),
+    # Experimental: greedy batches of at most four rows on gfx1151 score the
+    # packed BF16 lm_head through a certified INT4 proxy, rescoring exactly
+    # every row that can still be the argmax.
+    "VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD", "0").lower() in ("true", "1")
     ),
     # Pack only the 131072x3072 BF16 target lm_head on gfx1201 using lossless
     # bf16x12 decoded into the incumbent WMMA reduction order.

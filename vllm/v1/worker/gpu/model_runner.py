@@ -1850,7 +1850,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            logits = None
+            if envs.VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD:
+                from vllm.models.mistral.mistral_large5.amd import certified_head_strix
+
+                logits = certified_head_strix.try_sample_logits(
+                    self, input_batch, grammar_output, sample_hidden_states
+                )
+            if logits is None:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -2299,7 +2307,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            if envs.VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS:
+                from vllm.models.mistral.mistral_large5.amd import adapt_rows
+
+                model_output = adapt_rows.run_window(self, input_batch, batch_desc)
+            else:
+                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(

@@ -851,7 +851,12 @@ class VllmConfig:
             or not speculative_config.uses_dynamic_speculative_decoding()
             or num_new_sampled_tokens <= 0
         ):
-            return {decode_query_len: max_num_seqs}
+            shorter = (
+                dict.fromkeys(range(2, decode_query_len), 1)
+                if envs.VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS
+                else {}
+            )
+            return {**shorter, decode_query_len: max_num_seqs}
         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
         dense_schedule = build_dynamic_sd_schedule_lookup(
@@ -1819,6 +1824,13 @@ class VllmConfig:
 
     def __post_init__(self):
         """Verify configs are valid & consistent with each other."""
+        # These speculators cannot own the same window.
+        if envs.VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS:
+            if envs.VLLM_ROCM_ML5_GFX1151_TREE4:
+                raise ValueError("gfx1151 ADAPT_ROWS cannot use TREE4")
+        elif envs.VLLM_ROCM_ML5_GFX1151_RUNNER_UP:
+            raise ValueError("gfx1151 RUNNER_UP requires ADAPT_ROWS")
+
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
 

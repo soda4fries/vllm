@@ -15,6 +15,15 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .rdna_wmma import _wmma_bf16
 
+
+def _swap_pair(u):
+    from vllm.model_executor.kernels.linear.flydsl_dense_bf16_gfx1201 import (
+        _dpp_xor1_i32,
+    )
+
+    return _dpp_xor1_i32(u)
+
+
 _NT_STORE_AUX = 6  # gfx11 slc | dlc
 _MAX_BUF_BYTES = (1 << 31) - 1  # AMD 32-bit signed raw buffer byte-offset limit
 
@@ -38,7 +47,7 @@ def _raw_load_v4i32_soff(ptr, voff_bytes, soff_bytes):
     return fx.Vector(res, shape=4, dtype=fx.Int32)
 
 
-def _store_raw_i32(ptr, off_i32, val_i32):
+def _store_raw_i32(ptr, off_i32, val_i32, aux=_NT_STORE_AUX):
     rsrc = fx.rocdl.get_buffer_rsrc(ptr)
     vo = (fx.Int32(off_i32) * fx.Int32(4)).ir_value()
     llvm.call_intrinsic(
@@ -49,7 +58,7 @@ def _store_raw_i32(ptr, off_i32, val_i32):
             rsrc,
             vo,
             fx.Int32(0).ir_value(),
-            fx.Int32(_NT_STORE_AUX).ir_value(),
+            fx.Int32(aux).ir_value(),
         ],
         [],
         [],
@@ -58,6 +67,29 @@ def _store_raw_i32(ptr, off_i32, val_i32):
 
 def _f32_to_bf16_u16_rtne(val_f32):
     return val_f32.to(fx.BFloat16).bitcast(fx.Int16).to(fx.Int32) & fx.Int32(0xFFFF)
+
+
+# tanh(z) = z * P(z^2) / Q(z^2) on [0, 4.6], highest power first.
+_TANH_P = (5.4345700846170075e-06, 0.0025482559576630592, 0.12587064504623413, 1.0)
+_TANH_Q = (0.0001738967257551849, 0.02228335104882717, 0.45920369029045105, 1.0)
+
+
+def _clamped_relu2_u16(u):
+    """mlp.clamped_relu2 at clamp 16 on BF16 bits, equal for every BF16 input."""
+    g = (u << fx.Int32(16)).bitcast(fx.Float32)
+    zero, zmax = fx.Float32(0.0), fx.Float32(4.6)
+    # Ordered compares keep NaN. The BF16 result is 256 from zmax on.
+    z = (g < zero).select(zero, g * fx.Float32(1 / 16))
+    z = (z > zmax).select(zmax, z)
+    s = z * z
+    p, q = fx.Float32(_TANH_P[0]), fx.Float32(_TANH_Q[0])
+    for i in range_constexpr(1, 4):
+        p = fx.math.fma(p, s, fx.Float32(_TANH_P[i]))
+        q = fx.math.fma(q, s, fx.Float32(_TANH_Q[i]))
+    f32 = fx.Float32.ir_type
+    rcp = llvm.call_intrinsic(f32, "llvm.amdgcn.rcp.f32", [q.ir_value()], [], [])
+    r = z * p * fx.Float32(rcp) * fx.Float32(16.0)
+    return _f32_to_bf16_u16_rtne(r * r)
 
 
 # N, K -> waves along N, adjacent N tiles, K stagger axis, K splits.
@@ -74,8 +106,19 @@ _TILES = {
 
 
 @functools.cache
-def _build_dense_bf16_gemm(N: int, K: int, STRIDE: int, M_TAIL: bool):
+def _build_dense_bf16_gemm(
+    N: int,
+    K: int,
+    STRIDE: int,
+    M_TAIL: bool,
+    GDP_PANEL: int = 0,
+    RELU2: bool = False,
+):
     WN, GROUP_SIZE, K_STAGGER_MODE, SPLIT_K = _TILES[N, K]
+    assert not RELU2 or SPLIT_K == 1
+    if GDP_PANEL:
+        assert (N, K) == (18432, 3072) and N % GDP_PANEL == 0 and GDP_PANEL % 256 == 0
+        GROUP_SIZE = 8
     WM, MT, NT = 2, 4, 4
     BK = 64
     BM = WM * MT * 16
@@ -144,7 +187,16 @@ def _build_dense_bf16_gemm(N: int, K: int, STRIDE: int, M_TAIL: bool):
                 row_clamped = (row_a < rows).select(row_a, (rows - 1))
                 a_g_offs.append(row_clamped * fx.Int32(K * 2) + ld_c0 * fx.Int32(16))
 
-        b_g_base = (n_blk + ld_r0) * fx.Int32(STRIDE * 2) + ld_c0 * fx.Int32(16)
+        if const_expr(GDP_PANEL != 0):
+            # Physical B layout [N / panel, K / 64, panel, 64]. Each K step
+            # reads adjacent cache lines. The reduction order is unchanged.
+            b_g_base = (
+                (n_blk // fx.Int32(GDP_PANEL)) * fx.Int32(GDP_PANEL * K * 2)
+                + (n_blk % fx.Int32(GDP_PANEL) + ld_r0) * fx.Int32(BK * 2)
+                + ld_c0 * fx.Int32(16)
+            )
+        else:
+            b_g_base = (n_blk + ld_r0) * fx.Int32(STRIDE * 2) + ld_c0 * fx.Int32(16)
         lds_st_base = ld_r0 * fx.Int32(ROW_DW) + ld_c0 * fx.Int32(4)
         a_rd_base = (m_wave + cc) * fx.Int32(ROW_DW)
         b_rd_base = fx.Int32(A_STAGE_DW) + (n_wave + cc) * fx.Int32(ROW_DW)
@@ -184,6 +236,12 @@ def _build_dense_bf16_gemm(N: int, K: int, STRIDE: int, M_TAIL: bool):
             return _raw_load_v4i32_soff(xp, a_g_offs[it], kb)
 
         def issue_b(kb, it):
+            if const_expr(GDP_PANEL != 0):
+                return _raw_load_v4i32_soff(
+                    wp,
+                    b_g_base,
+                    kb * fx.Int32(GDP_PANEL) + fx.Int32(it * ROWS_PER_ITER * BK * 2),
+                )
             return _raw_load_v4i32_soff(
                 wp, b_g_base, kb + fx.Int32(it * ROWS_PER_ITER * STRIDE * 2)
             )
@@ -273,7 +331,13 @@ def _build_dense_bf16_gemm(N: int, K: int, STRIDE: int, M_TAIL: bool):
                     packed_list = []
                     for j in range_constexpr(8):
                         b0_u = _f32_to_bf16_u16_rtne(v[j])
-                        b1_u = b0_u.shuffle_xor(1, 32)
+                        if const_expr(RELU2):
+                            b0_u = _clamped_relu2_u16(b0_u)
+                        b1_u = (
+                            _swap_pair(b0_u)
+                            if const_expr(GDP_PANEL != 0)
+                            else b0_u.shuffle_xor(1, 32)
+                        )
                         packed_list.append(b0_u | (b1_u << fx.Int32(16)))
                     if is_even_cc:
                         for j in range_constexpr(8):
@@ -283,6 +347,9 @@ def _build_dense_bf16_gemm(N: int, K: int, STRIDE: int, M_TAIL: bool):
                                     yp,
                                     row_out * n_half_stride + col_pair,
                                     packed_list[j],
+                                    0
+                                    if const_expr(GDP_PANEL != 0 or RELU2)
+                                    else _NT_STORE_AUX,
                                 )
         else:
             slice_off = sk_id * (rows * N)
@@ -316,7 +383,9 @@ def _build_dense_bf16_gemm(N: int, K: int, STRIDE: int, M_TAIL: bool):
     return functools.partial(_run_compiled, go)
 
 
-def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
+def flydsl_dense_bf16_gemm(
+    x: torch.Tensor, w: torch.Tensor, relu2: bool = False
+) -> torch.Tensor | None:
     """Use WMMA on the tuned projection shapes, including padded weights."""
     if (
         x.ndim != 2
@@ -347,7 +416,7 @@ def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | N
 
     out = x.new_empty((m, n))
     dest = out if splits == 1 else x.new_empty((2, m, n), dtype=torch.float32)
-    fn = _build_dense_bf16_gemm(n, k, stride, m % 128 != 0)
+    fn = _build_dense_bf16_gemm(n, k, stride, m % 128 != 0, RELU2=relu2)
     fn(
         x.view(-1).view(torch.int32),
         w.as_strided((span,), (1,)).view(torch.int32),

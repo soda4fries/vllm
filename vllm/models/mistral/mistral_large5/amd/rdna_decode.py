@@ -234,6 +234,71 @@ def _route(
     tl.store(Ids + t * 10 + ranks, ids, ranks < 10)
 
 
+@triton.jit
+def _take_best(keys, experts):
+    best = tl.argmax(keys, 0, tie_break_left=True)
+    return best, tl.where(experts == best, -float("inf"), keys)
+
+
+@triton.jit
+def _store_route(w, d, expert, score, total, scale, Padding, t):
+    weight = tl.math.div_rn(score, total) * scale
+    if Padding is not None:
+        padded = tl.load(Padding + t)
+        weight = tl.where(padded, 0.0, weight)
+        expert = tl.where(padded, -1, expert)
+    tl.store(w, weight)
+    tl.store(d, expert)
+
+
+@triton.jit
+def _route_batch(Scores, Bias, Padding, Weights, Ids, scale):
+    """Stable top 10 with weights normalized in the order of the torch ops.
+
+    `weights.sum(-1)` over ten contiguous FP32 values adds elements 8 and 9 to
+    0 and 1, then reduces the eight partial sums as a balanced tree.
+    """
+    t = tl.program_id(0)
+    experts = tl.arange(0, 512)
+    row = Scores + t * 512
+    keys = tl.load(row + experts) + tl.load(Bias + experts)
+    i0, keys = _take_best(keys, experts)
+    i1, keys = _take_best(keys, experts)
+    i2, keys = _take_best(keys, experts)
+    i3, keys = _take_best(keys, experts)
+    i4, keys = _take_best(keys, experts)
+    i5, keys = _take_best(keys, experts)
+    i6, keys = _take_best(keys, experts)
+    i7, keys = _take_best(keys, experts)
+    i8, keys = _take_best(keys, experts)
+    i9, keys = _take_best(keys, experts)
+    s0, s1, s2 = tl.load(row + i0), tl.load(row + i1), tl.load(row + i2)
+    s3, s4, s5 = tl.load(row + i3), tl.load(row + i4), tl.load(row + i5)
+    s6, s7, s8 = tl.load(row + i6), tl.load(row + i7), tl.load(row + i8)
+    s9 = tl.load(row + i9)
+    low = ((s0 + s8) + (s1 + s9)) + (s2 + s3)
+    total = low + ((s4 + s5) + (s6 + s7))
+    w, d = Weights + t * 10, Ids + t * 10
+    _store_route(w, d, i0, s0, total, scale, Padding, t)
+    _store_route(w + 1, d + 1, i1, s1, total, scale, Padding, t)
+    _store_route(w + 2, d + 2, i2, s2, total, scale, Padding, t)
+    _store_route(w + 3, d + 3, i3, s3, total, scale, Padding, t)
+    _store_route(w + 4, d + 4, i4, s4, total, scale, Padding, t)
+    _store_route(w + 5, d + 5, i5, s5, total, scale, Padding, t)
+    _store_route(w + 6, d + 6, i6, s6, total, scale, Padding, t)
+    _store_route(w + 7, d + 7, i7, s7, total, scale, Padding, t)
+    _store_route(w + 8, d + 8, i8, s8, total, scale, Padding, t)
+    _store_route(w + 9, d + 9, i9, s9, total, scale, Padding, t)
+
+
+def route_batch(scores, bias, padding, scale):
+    m = scores.shape[0]
+    weights = scores.new_empty(m, 10)
+    ids = scores.new_empty((m, 10), dtype=torch.int32)
+    _route_batch[(m,)](scores, bias, padding, weights, ids, scale, num_warps=1)
+    return weights, ids
+
+
 def route(scores, bias, padding, scale, *, sigmoid=False, normalize=True):
     m = scores.shape[0]
     weights = scores.new_empty(m, 10)

@@ -4,14 +4,20 @@
 
 import weakref
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.mxfp4.rdna_mx_copy import lookup as decode_copy
 
 from .format import BLOCK, PackedWeight, encode
+
+if TYPE_CHECKING:
+    from vllm.models.mistral.mistral_large5.amd.certified_head_strix import (
+        StrixCertifiedHead,
+    )
 
 logger = init_logger(__name__)
 
@@ -22,6 +28,7 @@ class _Entry(NamedTuple):
     owner: weakref.ref
     packed: PackedWeight
     batch: dict[int, Callable]
+    certified: "StrixCertifiedHead | None" = None
 
 
 # The custom op can receive a view of the parameter. Keep the entry only
@@ -33,14 +40,19 @@ def _key(w: torch.Tensor):
     return (w.data_ptr(), w.size(0), w.size(1), w.stride(0))
 
 
-def _register(w: torch.Tensor, pw: PackedWeight, batch: dict[int, Callable]) -> None:
+def _register(
+    w: torch.Tensor,
+    pw: PackedWeight,
+    batch: dict[int, Callable],
+    certified: "StrixCertifiedHead | None" = None,
+) -> None:
     key = _key(w)
 
     def drop(ref: weakref.ref) -> None:
         if key in _PACKED and _PACKED[key].owner is ref:
             del _PACKED[key]
 
-    _PACKED[key] = _Entry(weakref.ref(w, drop), pw, batch)
+    _PACKED[key] = _Entry(weakref.ref(w, drop), pw, batch, certified)
 
 
 def _lookup(w: torch.Tensor) -> _Entry | None:
@@ -56,12 +68,16 @@ def _lookup(w: torch.Tensor) -> _Entry | None:
 def try_gemm(
     x: torch.Tensor, w: torch.Tensor, *, head: bool = False, matmul: bool = False
 ) -> torch.Tensor | None:
-    entry = _lookup(w)
-    if entry is None or x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
         return None
     if x.shape[-1] != w.size(1):
         return None
     m = x.numel() // w.size(1)
+    if not (head or matmul) and (copy := decode_copy(w, m)) is not None:
+        return copy(x)
+    entry = _lookup(w)
+    if entry is None:
+        return None
     if matmul or (head and m > 4):
         kernel = entry.batch.get(m)
         if kernel is None or not x.is_contiguous() or head != (w.shape == _HEAD):
@@ -170,6 +186,7 @@ def pack_model(model: torch.nn.Module) -> None:
             or w.ndim != 2
             or w.stride(1) != 1
             or w.dtype != torch.bfloat16
+            or decode_copy(w, 1) is not None
         ):
             continue
         n, k = w.shape
@@ -185,8 +202,19 @@ def pack_model(model: torch.nn.Module) -> None:
             and n * w.stride(0) * 2 < 2**31
         ):
             if (old := _lookup(w)) is not None:
+                if old.certified is not None:
+                    old.certified.invalidate()
                 pw = encode(w.data, dense_escapes=True, out=old.packed)
-                _register(w, pw, old.batch)
+                certified = None
+                if old.certified is not None:
+                    from vllm.models.mistral.mistral_large5.amd import (
+                        certified_head_strix,
+                    )
+
+                    certified = certified_head_strix.optional_head(
+                        w, pw, device_memory_info(w.device)[0], old.certified
+                    )
+                _register(w, pw, old.batch, certified)
             else:
                 todo[_key(w)] = (
                     w,
@@ -220,6 +248,20 @@ def pack_model(model: torch.nn.Module) -> None:
             "Lossless pack unavailable, keeping dense weights", exc_info=True
         )
         return
+    if envs.VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD and on_gfx1151():
+        from vllm.models.mistral.mistral_large5.amd import certified_head_strix
+
+        for w, head in todo.values():
+            if head and w.shape == _HEAD:
+                # After packing, so the proxy does not add to the load peak.
+                torch.accelerator.empty_cache()
+                key = _key(w)
+                entry = _PACKED[key]
+                _PACKED[key] = entry._replace(
+                    certified=certified_head_strix.optional_head(
+                        w, entry.packed, device_memory_info(w.device)[0]
+                    )
+                )
     logger.info(
         "Lossless pack: %d matrices, %.3f GB BF16, %.3f GB read, %.3f GB extra",
         len(todo),

@@ -2631,6 +2631,13 @@ def gdp_prefill_fused_gfx950(
         if prefill_slots.dtype == torch.int64
         else prefill_slots.to(torch.int64)
     )
+    if slots_i64.stride(0) != 1:
+        # With MTP the state block table is [N, 1 + num_spec], so column 0 has
+        # no unit-stride axis (.to() and .contiguous() keep it on a [1] view),
+        # and FlyDSL's dynamic layout needs one.
+        slots_i64 = torch.empty(
+            slots_i64.shape, dtype=torch.int64, device=slots_i64.device
+        ).copy_(slots_i64)
     hi_u8 = has_initial_state.view(torch.uint8).contiguous()
     cu_i32 = (
         step_starts if step_starts.dtype == torch.int32 else step_starts.to(torch.int32)

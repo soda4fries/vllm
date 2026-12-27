@@ -2142,6 +2142,14 @@ def rocm_aiter_sparse_attn_indexer(
 
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
         num_rows = logits.shape[0]
+        # A lone request's last row may be a draft outside the chain before it.
+        runner_up = getattr(
+            forward_context.no_compile_layers[k_cache_prefix], "runner_up", None
+        )
+        if runner_up is not None and num_rows not in runner_up.ROWS:
+            runner_up = None
+        if runner_up is not None:
+            runner_up.mask_siblings(logits, decode_metadata.seq_lens)
 
         # FULL graphs are not keyed by context length, so use a replay-safe
         # upper bound when choosing the captured kernel.
@@ -2183,6 +2191,8 @@ def rocm_aiter_sparse_attn_indexer(
                 logits.stride(1),
                 topk_tokens,
             )
+        if runner_up is not None:
+            runner_up.drop_siblings(topk_indices, decode_metadata.seq_lens)
 
         _merge_dcp_topk_global(
             logits,

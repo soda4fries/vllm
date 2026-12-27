@@ -56,6 +56,7 @@ from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
     get_ml5_layer_specs,
 )
+from vllm.models.mistral.mistral_large5.amd import tree4
 from vllm.models.mistral.mistral_large5.amd.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral_large5.amd.gfx950_tp1_route_up import (
     latent_moe_class,
@@ -341,7 +342,7 @@ class MistralLarge5DecoderLayer(nn.Module):
     def forward(
         self, positions: torch.Tensor, residual_streams: torch.Tensor
     ) -> torch.Tensor:
-        shortcut = local = None
+        shortcut = local = mark = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
@@ -353,6 +354,13 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             if self.mlp.overlap:
                 local = self.mlp.fork(shortcut)
+            elif self.mlp.late_overlap:
+                ordered = self.mlp.early_fork and isinstance(
+                    self.self_attn, MistralGDPAttention
+                )
+                mark = self.mlp.mark(normed, ordered)
+                if ordered:
+                    normed = mark
         else:
             normed = self.attention_wide_residual.read_normed(
                 residual_streams, self.input_layernorm
@@ -373,7 +381,10 @@ class MistralLarge5DecoderLayer(nn.Module):
         )
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
-            routed, shared = self.mlp(ffn_input, shortcut, shortcut, local)
+            if self.mlp.late_overlap:
+                routed, shared = self.mlp(ffn_input, shortcut, shortcut, mark=mark)
+            else:
+                routed, shared = self.mlp(ffn_input, shortcut, shortcut, local)
             update = routed + shared
         else:
             update = self.mlp(ffn_input)
@@ -769,6 +780,12 @@ def prepare_ml5_weights(
 _WIDE_PREFILL_MIN_ROWS = 256
 
 
+def _runner_up_model_state_cls():
+    from .adapt_rows import RunnerUpModelState
+
+    return RunnerUpModelState
+
+
 def _use_wide_prefill(vllm_config: VllmConfig) -> bool:
     if GFX1201:
         if (
@@ -799,6 +816,12 @@ def _use_wide_prefill(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _tree4_model_state_cls():
+    from .tree4_runtime import Tree4ModelState
+
+    return Tree4ModelState
+
+
 class MistralLarge5ForCausalLM(
     nn.Module,
     MistralLarge5HybridState,
@@ -820,6 +843,12 @@ class MistralLarge5ForCausalLM(
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        extra = vllm_config.additional_config
+        opts = extra.get("ml5_dense") if isinstance(extra, dict) else None
+        if opts is not None:
+            from .dense_screen import check_modules, configure
+
+            screen = configure(vllm_config, opts)
         self.model = MistralLarge5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -856,6 +885,13 @@ class MistralLarge5ForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._init_moe_metadata()
+        if tree4.enabled(vllm_config):
+            self.get_model_state_cls = _tree4_model_state_cls
+        if envs.VLLM_ROCM_ML5_GFX1151_RUNNER_UP:
+            self.get_model_state_cls = _runner_up_model_state_cls
+        self._dense_targets = None
+        if opts is not None:
+            self._dense_targets = check_modules(self, screen)
 
     def _init_moe_metadata(self) -> None:
         self.expert_weights = []
@@ -988,12 +1024,21 @@ class MistralLarge5ForCausalLM(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         sublayer_blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
-        return prepare_ml5_weights(
-            self,
-            self.packed_modules_mapping,
-            weights,
-            lambda raw_name: map_ml5_weight_name(raw_name, sublayer_blocks),
-        )
+
+        def mapped(name):
+            return map_ml5_weight_name(name, sublayer_blocks)
+
+        if self._dense_targets:
+            from .dense_policy import audit_pairs
+
+            pairs = ((n, w) for raw, w in weights if (n := mapped(raw)) is not None)
+            return prepare_ml5_weights(
+                self,
+                self.packed_modules_mapping,
+                audit_pairs(pairs, self._dense_targets),
+                lambda name: name,
+            )
+        return prepare_ml5_weights(self, self.packed_modules_mapping, weights, mapped)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -1001,6 +1046,14 @@ class MistralLarge5ForCausalLM(
             self._prepare_weights(weights),
             mapper=self._packed_weights_mapper(),
         )
+
+    def process_weights_after_loading(self) -> None:
+        if (packed := getattr(self, "_dense_packed", None)) is not None:
+            packed.audit(self)
+        elif GFX1151 and envs.VLLM_ROCM_ML5_MIXED_MAX != "off":
+            from .dense_max import install
+
+            install(self)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -1045,6 +1098,10 @@ class MistralLarge5ForConditionalGeneration(  # unref: ignore[unused-class]
                 vllm_config.model_config.hf_text_config.rms_norm_eps
             )
         self._sync_moe_metadata_from_language_model()
+        if tree4.enabled(vllm_config):
+            self.get_model_state_cls = _tree4_model_state_cls
+        if envs.VLLM_ROCM_ML5_GFX1151_RUNNER_UP:
+            self.get_model_state_cls = _runner_up_model_state_cls
 
     def forward(
         self,

@@ -15,6 +15,7 @@ from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheConfig, CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -64,6 +65,8 @@ from vllm.v1.attention.ops.rocm_octave import sign_bits
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+logger = init_logger(__name__)
+
 
 @functools.cache
 def _flydsl_prefill():
@@ -97,6 +100,40 @@ def rdna_sparse_mqa_fp8_fwd(
     return triton_sparse_mqa_fp8_fwd(
         q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits
     )
+
+
+def _gfx1151_decode_twin(fallback, fp8: bool):
+    from .sparse_mqa_decode_gfx1151 import gfx1151_sparse_mqa_decode
+
+    def decode(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        attn_sink=None,
+        topk_length=None,
+        out=None,
+        num_splits=None,
+    ):
+        result = gfx1151_sparse_mqa_decode(
+            q,
+            kv,
+            indices,
+            sm_scale,
+            attn_sink,
+            topk_length,
+            out,
+            num_splits,
+            fp8=fp8,
+        )
+        if result is None:
+            return fallback(
+                q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits
+            )
+        logger.info_once("Using gfx1151 pipelined sparse MQA decode")
+        return result
+
+    return decode
 
 
 @functools.cache
@@ -432,6 +469,13 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         if self.is_fp8 and GFX1151:
             self.kernel = rdna_sparse_mqa_fp8_fwd
         self.decode_kernel = self.kernel
+        if (
+            GFX1151
+            and envs.VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN
+            and self.octave_fmt is None
+            and self.dcp_world_size == 1
+        ):
+            self.decode_kernel = _gfx1151_decode_twin(self.decode_kernel, self.is_fp8)
         if (
             rdna_decode.GFX1201
             and self.is_fp8

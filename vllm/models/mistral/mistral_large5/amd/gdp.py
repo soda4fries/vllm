@@ -15,6 +15,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
@@ -36,7 +37,12 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.utils import gfx950_exact_bf16
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.mistral.mistral_large5.amd import rdna_decode
+from vllm.models.mistral.mistral_large5.amd import (
+    rdna_decode,
+    rdna_gdp_statelog,
+    runner_up,
+    tree4,
+)
 from vllm.models.mistral.mistral_large5.amd.gdp_chunk_o import gdp_chunk_fwd_o
 from vllm.models.mistral.mistral_large5.amd.gdp_conv_prep import (
     gdp_conv_prep,
@@ -71,6 +77,8 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.kv_cache_interface import MambaSpec
+
+logger = init_logger(__name__)
 
 
 def compute_log_decay(
@@ -473,6 +481,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and self.local_k_heads == self.local_v_heads == 12
             and _gfx1201_flydsl_fused() is not None
         )
+        self.tree = tree4.layer_state(vllm_config)
         self.o_norm = RMSNormGated(
             self.output_dim // self.tp_size,
             eps=config.rms_norm_eps,
@@ -483,10 +492,31 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         for parameter in (self.dt_bias, self.A_log, self.o_norm.weight):
             set_weight_attrs(parameter, {"weight_loader": sharded_weight_loader(0)})
 
+        # Prefix caching relocates state blocks, and a connector copies them.
+        self.use_state_log = (
+            rdna_decode.GFX1151
+            and envs.VLLM_ROCM_ML5_GFX1151_GDP_STATELOG
+            and 0 < self.num_spec <= rdna_gdp_statelog.MAX_LOG_ROWS
+            and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
+            and self.local_k_heads == self.local_v_heads
+            and self.decay_lower_bound is None
+            and self.get_state_dtype()[1] == torch.float32
+            and not self.cache_config.enable_prefix_caching
+            and vllm_config.kv_transfer_config is None
+        )
+
         static_context = vllm_config.compilation_config.static_forward_context
         if prefix in static_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        if self.use_state_log:
+            self.state_mode = rdna_gdp_statelog.new_mode(
+                self.kv_cache[1], self.num_spec + 1
+            )
+            logger.info_once("Using gfx1151 GDP state log")
 
     @classmethod
     def state_shape(
@@ -587,7 +617,33 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         convolve: bool = True,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if convolve:
+        # The last row of these windows may be a runner-up draft.
+        window = (
+            envs.VLLM_ROCM_ML5_GFX1151_RUNNER_UP
+            and accepted is not None
+            and out is not None
+            and slots.shape == (1, 4)
+            and mixed_qkv.shape[0] in runner_up.ROWS
+        )
+        tree = None
+        if (
+            accepted is not None
+            and out is not None
+            and slots.shape == (1, tree4.ROWS)
+            and mixed_qkv.shape[0] == tree4.ROWS
+        ):
+            tree = self.tree
+        if convolve and tree is not None:
+            conv_state, conv_weight = self._conv_state_and_weight()
+            mixed_qkv = tree4.conv_window(
+                mixed_qkv, conv_weight, conv_state, slots, accepted, tree
+            )
+        elif convolve and window:
+            conv_state, conv_weight = self._conv_state_and_weight()
+            mixed_qkv = runner_up.conv_window(
+                mixed_qkv, conv_weight, conv_state, slots, accepted
+            )
+        elif convolve:
             conv_state, conv_weight = self._conv_state_and_weight()
             mixed_qkv = causal_conv1d_update(
                 mixed_qkv,
@@ -624,6 +680,48 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
             and self.decay_lower_bound is None
         ):
+            if tree is not None:
+                tree4.gdp_step(
+                    mixed_qkv,
+                    gate_logits,
+                    self.A_log,
+                    self.dt_bias,
+                    self.kv_cache[1],
+                    slots,
+                    out,
+                    starts,
+                    accepted,
+                    tree,
+                )
+                return out
+            if accepted is not None and self.use_state_log:
+                from .rdna_gdp_statelog_flydsl import gdp_step_log
+
+                gdp_step_log(
+                    mixed_qkv,
+                    gate_logits,
+                    self.A_log,
+                    self.dt_bias,
+                    self.kv_cache[1],
+                    self.state_mode,
+                    slots,
+                    out,
+                    starts,
+                    accepted,
+                )
+                return out
+            if window:
+                runner_up.gdp_step(
+                    mixed_qkv,
+                    gate_logits,
+                    self.A_log,
+                    self.dt_bias,
+                    self.kv_cache[1],
+                    slots,
+                    out,
+                    accepted,
+                )
+                return out
             rdna_decode.gdp_step(
                 mixed_qkv,
                 gate_logits,
@@ -636,6 +734,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 accepted,
             )
             return out
+        assert tree is None and not window
+        if accepted is not None and self.use_state_log:
+            accepted = rdna_gdp_statelog.commit(
+                self.kv_cache[1], self.state_mode, slots, starts, accepted
+            )
         q, k, v = self._split_qkv(mixed_qkv)
         g, beta = self._gates(gate_logits)
         result = gated_delta_net_decode(
@@ -990,6 +1093,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         ):
             qkv_gate, gate_logits = torch.ops.vllm.ml5_gdp_projections(
                 hidden_states, self.wqkv_gate.weight, self.w_decay_beta.weight
+            )
+        elif qkv_gate_input is None and hasattr(
+            self.wqkv_gate.quant_method, "apply_with_decay"
+        ):
+            # Packed Mixed GDP input: decay/beta rows in the same launch.
+            qkv_gate, gate_logits = self.wqkv_gate.quant_method.apply_with_decay(
+                self.wqkv_gate, hidden_states, self.w_decay_beta
             )
         else:
             if qkv_gate_input is None:

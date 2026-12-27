@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -24,7 +25,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
-from vllm.models.mistral.mistral_large5.amd import is_rdna
+from vllm.models.mistral.mistral_large5.amd import is_rdna, runner_up, tree4
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
@@ -601,6 +602,35 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         )
 
 
+def _tree4_indexer(
+    hidden_states: torch.Tensor,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    topk: torch.Tensor,
+    tree: torch.Tensor,
+    prefix: LayerNameType,
+) -> None:
+    """The released indexer, minus row 3's siblings in a c1 tree window."""
+    context = get_forward_context()
+    cache = context.no_compile_layers[_resolve_layer_name(prefix)]
+    metadata = context.attn_metadata
+    md = metadata[cache.prefix] if isinstance(metadata, dict) else None
+    if isinstance(md, DeepseekV32IndexerMetadata) and tree4.is_window(md):
+        tree4.indexer_topk(
+            q, cache.kv_cache, weights, md, topk, cache.max_model_len, tree
+        )
+    else:
+        cache.released_indexer(hidden_states, q, None, weights)
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_amd_tree4_indexer",
+    op_func=_tree4_indexer,
+    mutates_args=["topk"],
+    fake_impl=lambda *args: None,
+)
+
+
 class MistralLarge5Indexer(nn.Module):
     """Replicated NoPE lightning indexer producing request-relative top-k."""
 
@@ -652,6 +682,7 @@ class MistralLarge5Indexer(nn.Module):
                 raise ValueError(
                     f"Expected a finite nonnegative indexer amax floor: {floor}"
                 )
+        self.tree = tree4.layer_state(vllm_config)
         eps = getattr(config, "indexer_norm_eps", 1e-6)
         self.q_input_norm = LayerNorm(config.hidden_size, eps=eps)
         self.wq_b = ReplicatedLinear(
@@ -661,11 +692,13 @@ class MistralLarge5Indexer(nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.wq_b",
         )
+        online = getattr(vllm_config.quant_config, "online_quantization_config", None)
+        probe = f"{prefix}.wk_weights_proj" in getattr(online, "expected", {})
         self.wk_weights_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [self.head_dim, self.n_heads],
             bias=False,
-            quant_config=None,
+            quant_config=online if probe else None,
             disable_tp=True,
             prefix=f"{prefix}.wk_weights_proj",
         )
@@ -697,6 +730,15 @@ class MistralLarge5Indexer(nn.Module):
                 # Sparse MQA sums keys in index order: keep it run-to-run exact.
                 stable_topk=True,
             )
+        if self.tree is not None:
+            assert self.indexer_op is not None
+            self.k_cache.max_model_len = self.max_model_len
+            self.k_cache.released_indexer = self.indexer_op.forward_hip
+        if (
+            envs.VLLM_ROCM_ML5_GFX1151_RUNNER_UP
+            and getattr(config, "model_type", None) != "mistral_large5_mtp"
+        ):
+            self.k_cache.runner_up = runner_up
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q, _ = self.wq_b(self.q_input_norm(hidden_states))
@@ -731,4 +773,14 @@ class MistralLarge5Indexer(nn.Module):
             self.weights_scale,
             self.q_amax_floor,
         )
+        if self.tree is not None:
+            torch.ops.vllm.mistral_large5_amd_tree4_indexer(
+                hidden_states,
+                q_fp8,
+                scaled_weights,
+                self.topk_indices_buffer,
+                self.tree,
+                prefix,
+            )
+            return self.topk_indices_buffer
         return self.indexer_op.forward_hip(hidden_states, q_fp8, None, scaled_weights)

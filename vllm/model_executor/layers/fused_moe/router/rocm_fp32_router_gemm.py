@@ -8,9 +8,11 @@ gfx1250: aiter tuned GEMM for BF16 weights at any token count.
 """
 
 import functools
+from collections.abc import Callable
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_gfx1201, on_rdna4
 from vllm.triton_utils import tl, triton
@@ -20,6 +22,12 @@ _MAX_TOKENS = 32
 _MAX_MACS = 1 << 27
 # Above this num_tokens * num_experts, hipBLASLt wins for BF16 weights.
 _MAX_BF16_TOKEN_EXPERTS = 8192
+
+# Twins of the FP32 dispatch for single router weights, by weight address. A twin
+# returns the same bits, or None for a batch it does not cover. The custom op looks them
+# up when it runs: another op would change the compiled graph, and with it the reduction
+# order of the kernels Inductor generates around the router.
+router_twins: dict[int, Callable[[torch.Tensor], torch.Tensor | None]] = {}
 
 
 @triton.jit
@@ -223,7 +231,10 @@ def rocm_fp32_router_gemm(
         # Reuse each router row across the batch. Preserve the RDNA4 K reduction.
         block_m = triton.next_power_of_2(num_tokens)
     elif is_gfx1201_nano_router(router_weight, num_tokens):
-        if num_tokens >= 32 and hidden_states.dtype == torch.bfloat16:
+        # Same FP32 reduction at every row count, so decode widths can use it too.
+        if (
+            num_tokens >= 32 or envs.VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE
+        ) and hidden_states.dtype == torch.bfloat16:
             kernel = _flydsl_router()
             if kernel is not None:
                 kernel(hidden_states, router_weight, output)

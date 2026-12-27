@@ -1230,6 +1230,12 @@ def init_mxfp4_linear_kernel(
 
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
+    if platform == PlatformEnum.ROCM and envs.VLLM_ROCM_RDNA_MX4_W4A16:
+        from vllm.model_executor.kernels.linear.mxfp4.rdna_w4a16 import (
+            RdnaW4A16MxFp4LinearKernel,
+        )
+
+        possible.insert(0, RdnaW4A16MxFp4LinearKernel)
 
     if envs.VLLM_BATCH_INVARIANT and platform in (
         PlatformEnum.CUDA,

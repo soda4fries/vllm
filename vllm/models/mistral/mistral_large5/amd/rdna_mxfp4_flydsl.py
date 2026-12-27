@@ -44,6 +44,30 @@ def _raw_load_v4i32(ptr, voff_bytes, imm_bytes=0, aux=0):
     return fx.Vector(res, shape=4, dtype=fx.Int32)
 
 
+def _raw_load_v2i32(ptr, voff_bytes, aux=0):
+    rsrc = fx.rocdl.get_buffer_rsrc(ptr)
+    res = llvm.call_intrinsic(
+        ir.VectorType.get([2], ir.IntegerType.get_signless(32)),
+        "llvm.amdgcn.raw.ptr.buffer.load.v2i32",
+        [
+            rsrc,
+            fx.Int32(voff_bytes).ir_value(),
+            fx.Int32(0).ir_value(),
+            fx.Int32(aux).ir_value(),
+        ],
+        [],
+        [],
+    )
+    return fx.Vector(res, shape=2, dtype=fx.Int32)
+
+
+def _w1_exponent(row_word, g):
+    """Exponent of block `g` in a packed W1 row that did not escape."""
+    lo, hi = row_word[0], row_word[1]
+    code = (g < 16).select(lo, hi) >> ((g & 15) * 2)
+    return ((hi >> 16) & 255) + (code & 3)
+
+
 def _store(ptr, off, val, dtype):
     view = fx.make_view(ptr + off, fx.make_layout(1, 1))
     frag = fx.make_rmem_tensor(1, dtype)
@@ -115,8 +139,17 @@ def _activate(val, clamp):
 
 
 @functools.cache
-def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool, WAVES_PER_GROUP: int):
+def _build(
+    N: int,
+    K: int,
+    TOPK: int,
+    DOWN: bool,
+    GROUPED: bool,
+    WAVES_PER_GROUP: int,
+    PACKED: bool = False,
+):
     GROUPS = K // 32
+    assert not PACKED or (GROUPS == 24 and not DOWN)
     max_lanes = 32 if (DOWN and K >= 1024) else 8
     LANES = next(
         lanes
@@ -187,6 +220,8 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool, WAVES_PER_GROUP
                 words = []
                 scales = []
                 offsets = []
+                if const_expr(PACKED):
+                    row_word = _raw_load_v2i32(sc, (e * N + n_base) * 8)
                 for st in range_constexpr(STEPS):
                     # Match the ungrouped GEMV's K reduction order.
                     if const_expr(DOWN):
@@ -198,7 +233,10 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool, WAVES_PER_GROUP
                     offsets.append(g)
                     base = (e * N + n_base) * GROUPS + g
                     words.append(_raw_load_v4i32(q, base * 16, 0, _NT_LOAD_AUX))
-                    scales.append(_load_u8(sc, base))
+                    if const_expr(PACKED):
+                        scales.append(_w1_exponent(row_word, g))
+                    else:
+                        scales.append(_load_u8(sc, base))
                 fx.rocdl.sched_barrier(0)
                 for it in range(count):
                     route = fx.rocdl.s_buffer_load(idx, (slot + it) * 2 + 1)
@@ -224,6 +262,8 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool, WAVES_PER_GROUP
             e_base = e * N
             accs = fx.make_rmem_tensor(NR, fx.Float32)
             accs.fill(0)
+            if const_expr(PACKED):
+                row_word = _raw_load_v2i32(sc, (e_base + n_base) * 8)
             for st in range(STEPS):
                 st_idx = ((st + bx + wave) & (STEPS - 1)) if STAGGER else st
                 g = lane + st_idx * LANES
@@ -238,7 +278,10 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool, WAVES_PER_GROUP
                     nn_safe = fx.min(nn, fx.Int32(N - 1)) if TAIL_N else nn
                     base = (e_base + nn_safe) * GROUPS + g
                     w_r.append(_raw_load_v4i32(q, base * 16, 0, _NT_LOAD_AUX))
-                    s_r.append(_load_u8(sc, base))
+                    if const_expr(PACKED):
+                        s_r.append(_w1_exponent(row_word, g))
+                    else:
+                        s_r.append(_load_u8(sc, base))
                 fx.rocdl.sched_barrier(0)
                 for r in range_constexpr(NR):
                     accs[r] = _dot32(w_r[r], x_step, s_r[r], accs[r])
@@ -294,7 +337,9 @@ def flydsl_decode_matmul(
     clamp: float,
     down: bool,
     groups: torch.Tensor | None = None,
+    packed: bool = False,
 ) -> bool:
+    """`packed` scales are the W1 rows of `pack_scales`, none of them escaped."""
     k, n = a.shape[1], w.shape[1]
     routes = ids.numel()
     if (
@@ -314,7 +359,7 @@ def flydsl_decode_matmul(
         return False
     tp2 = GFX1201 and groups is not None and (n, k) in ((2048, 768), (768, 2048))
     waves = 8 if tp2 and ids.shape[0] <= 32 else 4
-    run = _build(n, k, ids.shape[1], down, groups is not None, waves)
+    run = _build(n, k, ids.shape[1], down, groups is not None, waves, packed)
     run(
         a.contiguous().view(-1).view(torch.int32),
         w.view(-1).view(torch.int32),

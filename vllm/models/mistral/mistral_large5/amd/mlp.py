@@ -99,10 +99,23 @@ class ClampedReLU2FeedForward(nn.Module):
         # shared expert) so gfx1151 sparse-down repacking skips non-ReLU^2
         # projections of the same shape (such as SparseMQA o_proj).
         self.w2._rdna_relu2_down = True
+        # Opt-in weight-only MXFP4 RDNA kernel for dense FFNs (fuses ReLU^2).
+        self.w1._rdna_mx4_dense = self.w2._rdna_mx4_dense = True
 
     def forward(
         self, hidden_states: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
+        kernel = getattr(self.w1.quant_method, "kernel", None)
+        if (
+            kernel is not None
+            and getattr(kernel, "fuses_relu2", False)
+            and isinstance(hidden_states, torch.Tensor)
+        ):
+            activation = kernel.apply_weights(
+                self.w1, hidden_states, relu2_clamp=self.clamp_scale
+            )
+            x, _ = self.w2(activation)
+            return x
         x, _ = self.w1(hidden_states)
         activation: torch.Tensor | QuantizedActivation
         if (
@@ -115,6 +128,14 @@ class ClampedReLU2FeedForward(nn.Module):
             and x.is_contiguous()
         ):
             activation = _quantized_relu2(x, self.clamp_scale)
+        elif (
+            getattr(self, "draft_exact", False)  # set by rdna_draft_exact.install
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+        ):
+            from .rdna_draft_exact import clamped_relu2_exact
+
+            activation = clamped_relu2_exact(x, self.clamp_scale)
         else:
             activation = clamped_relu2(x, self.clamp_scale)
         x, _ = self.w2(activation)

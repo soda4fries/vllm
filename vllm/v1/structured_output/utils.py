@@ -57,6 +57,15 @@ def allocate_token_bitmask(num_rows: int, vocab_size: int) -> torch.Tensor:
     return torch.full(shape, -1, dtype=torch.int32, device="cpu")
 
 
+class DraftsWithRunnerUp(list[int]):
+    """A request's drafts, and one draft outside their chain: its verify row, the
+    row of its parent, and its token."""
+
+    def __init__(self, chain: list[int], runner_up: tuple[int, int, int]) -> None:
+        super().__init__(chain)
+        self.runner_up = runner_up
+
+
 def strip_speculative_padding(token_ids: list[int]) -> list[int]:
     """Drop speculative-decoding padding from a token block.
 

@@ -615,6 +615,8 @@ def rdna_mxfp4_experts_zskip_gfx1151(
     clamp_scale: float,
     *,
     output: torch.Tensor | None = None,
+    packed_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    packed_scales_m4: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Decode only. The K-major copy is incompatible with prefill kernels."""
     tokens, hidden = x.shape
@@ -647,6 +649,23 @@ def rdna_mxfp4_experts_zskip_gfx1151(
             x_contig, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale
         )
     ):
+        if packed_scales is not None:
+            from .rdna_mxfp4_packed_scales_gfx1151 import (
+                rdna_mxfp4_experts_packed_gfx1151,
+            )
+
+            return rdna_mxfp4_experts_packed_gfx1151(
+                x_contig,
+                w1,
+                s1,
+                w2,
+                s2,
+                *packed_scales,
+                topk_ids,
+                topk_weights,
+                clamp_scale,
+                torch.empty_like(x_contig) if output is None else output,
+            )
         w1_waves = 4 if tokens <= 16 else 8
         max_mt = 1 if tokens <= 16 else 3
         tile_m = max_mt * 16
@@ -702,6 +721,25 @@ def rdna_mxfp4_experts_zskip_gfx1151(
             num_warps=1,
         )
     act = torch.empty((routes, w1.shape[1]), device=x.device, dtype=x.dtype)
+    if tokens <= 4 and packed_scales_m4 is not None:
+        from .rdna_mxfp4_flydsl import flydsl_decode_matmul
+        from .rdna_mxfp4_packed_scales_gfx1151 import w2_packed_gemv
+
+        p1, p2 = packed_scales_m4
+        if flydsl_decode_matmul(
+            x_contig,
+            w1,
+            p1.view(torch.uint8),
+            act,
+            topk_ids,
+            topk_weights,
+            clamp_scale,
+            False,
+            groups,
+            packed=True,
+        ):
+            down = w2_packed_gemv(act, w2, s2, p2, topk_ids, groups, topk_weights)
+            return reduce_experts(down, x, topk, output, True)
     _decode_matmul(
         x_contig,
         w1,

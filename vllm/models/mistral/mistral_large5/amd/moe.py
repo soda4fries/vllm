@@ -19,6 +19,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, RoutedScaleMode
@@ -34,14 +35,21 @@ from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padd
 from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
     CustomRoutingRouter,
 )
+from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+    fp32_router_gemm_dispatch_impl,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.base_config import resolve_quant_method
+from vllm.model_executor.utils import refill_derived
 from vllm.models.mistral.mistral_large5.amd import rdna_decode
 from vllm.models.mistral.mistral_large5.amd.mlp import (
     ClampedReLU2FeedForward,
@@ -55,6 +63,8 @@ from vllm.utils.torch_utils import (
     aux_stream,
     direct_register_custom_op,
 )
+
+logger = init_logger(__name__)
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -132,6 +142,25 @@ def sigmoid_bias_routing(
             ids = ids.masked_fill(is_padding[:, None], -1)
         return weights.contiguous(), ids.contiguous()
     scores = logits.sigmoid()
+    if (
+        rdna_decode.GFX1151
+        and envs.VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH
+        and rdna_decode.MAX_DECODE_TOKENS < logits.shape[0] <= 48
+        and bias_space == "score"
+        and topk == 10
+        and logits.is_cuda
+        and logits.shape[1] == 512
+        and router_biases is not None
+        and router_biases.shape == (512,)
+        and router_biases.is_contiguous()
+        and router_biases.dtype == torch.float32
+        and (is_padding is None or is_padding.is_contiguous())
+    ):
+        # The torch ops below in one kernel, bit for bit.
+        logger.info_once("Using gfx1151 one-kernel ML5 routing at 17-48 rows")
+        return rdna_decode.route_batch(
+            scores.contiguous(), router_biases, is_padding, routed_scale
+        )
     if router_biases is None:
         keys = scores
     elif bias_space == "logit":
@@ -189,6 +218,55 @@ def _tp2_route(
         packed = torch.nn.functional.pad(packed, (0, 0, 0, 1))
     full = tensor_model_parallel_all_gather(packed, dim=0)[:rows]
     return full[:, :topk].contiguous().view(torch.float32), full[:, topk:].contiguous()
+
+
+def _pack_exact_router(weight: torch.Tensor) -> torch.Tensor | None:
+    """`pack_router`, if its kernel reproduces the BLAS library's FP32 logits."""
+    from .rdna_router_gfx1151 import EXPERTS, HIDDEN, MAX_ROWS, pack_router, twin
+
+    if weight.shape != (EXPERTS, HIDDEN) or weight.dtype != torch.float32:
+        return None
+    if (packed := pack_router(weight)) is None:
+        return None
+    generator = torch.Generator(weight.device).manual_seed(0)
+    x = torch.randn((MAX_ROWS, HIDDEN), device=weight.device, generator=generator)
+    x = x.to(torch.bfloat16)
+    for rows in range(1, MAX_ROWS + 1):
+        logits = twin(x[:rows], packed)
+        if logits is None:
+            return None
+        expected = fp32_router_gemm_dispatch_impl(x[:rows], weight, False)
+        if not torch.equal(logits.view(torch.int32), expected.view(torch.int32)):
+            return None
+    return packed
+
+
+class _BF16RouterMethod(UnquantizedLinearMethod):
+    """FP32 router that reads a BF16 copy of its weight at small batches."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        from vllm.model_executor.layers.fused_moe.router.rocm_fp32_router_gemm import (
+            router_twins,
+        )
+
+        from .rdna_router_gfx1151 import twin
+
+        if (old := getattr(layer, "packed_router", None)) is not None:
+            router_twins.pop(self.address)
+        super().process_weights_after_loading(layer)
+        # The registered tensor keeps its address from being reused.
+        self.weight = layer.weight.data
+        self.address = self.weight.data_ptr()
+        packed = _pack_exact_router(self.weight)
+        if packed is not None:
+            # Captured graphs read this copy across a layerwise reload.
+            packed = refill_derived(layer, "packed_router", packed)
+            router_twins[self.address] = partial(twin, packed=packed)
+            logger.info_once("Using gfx1151 BF16 ML5 routers at 1-4 rows")
+        elif old is not None:
+            raise ValueError(f"Reloaded {layer.prefix} has no exact BF16 copy")
+        else:
+            logger.warning_once("No exact BF16 ML5 router, keeping FP32")
 
 
 class ClampedReLU2TritonExperts(TritonExperts):
@@ -277,16 +355,73 @@ def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Ten
         # The join fills this buffer after the shared reduction is enqueued.
         return shortcut.new_empty((rows, latent))
     if not _use_side_stream(rows, moe.overlap_max_rows):
-        return moe.local_route(shortcut, shortcut)
+        result = moe.local_route(shortcut, shortcut)
+        return moe.project_up(result) if moe.draft_overlap else result
 
     # The join keeps this input live until the side stream finishes.
     moe.start.record()
     with torch.cuda.stream(moe.side):
         moe.start.wait()
         result = moe.local_route(shortcut, shortcut)
+        if moe.draft_overlap:
+            result = moe.project_up(result)
         moe.done.record()
     shortcut.record_stream(moe.side)
     return result
+
+
+def _mark(
+    normed: torch.Tensor, name: LayerNameType, ordered: bool = False
+) -> torch.Tensor:
+    """Record the fork point: everything the shortcut needs is on this stream.
+
+    Only reads the mixer input. Declaring it mutated would cut the fused
+    indexer norm off from the unrounded FP32 value it takes in this kernel.
+    The empty result keeps the op alive and ahead of the fork. Inductor may
+    still sink it below the mixer input projection, next to the fork. ordered
+    returns the mixer input itself, so a mixer that reads it runs after the mark.
+    """
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if _use_side_stream(normed.shape[0], moe.overlap_max_rows):
+        moe.start.record()
+    return normed if ordered else normed.new_empty((1,))
+
+
+def _mark_fake(
+    normed: torch.Tensor, name: LayerNameType, ordered: bool = False
+) -> torch.Tensor:
+    return normed.new_empty(normed.shape if ordered else (1,))
+
+
+def _late_fork(
+    shortcut: torch.Tensor, mark: torch.Tensor, latent: int, name: LayerNameType
+) -> torch.Tensor:
+    """Capture the experts at their usual place in the program.
+
+    An earlier consumer of the shortcut makes Inductor swap the two halves of
+    the fused residual read, which round differently. Replay order comes from
+    the events alone, so the side stream still starts at the mark.
+    """
+    del mark
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if not _use_side_stream(shortcut.shape[0], moe.overlap_max_rows):
+        return moe.local_route(shortcut, shortcut)
+    with torch.cuda.stream(moe.side):
+        moe.start.wait()
+        result = moe.local_route(shortcut, shortcut)
+        moe.done.record()
+    shortcut.record_stream(moe.side)
+    return result
+
+
+def _late_join_inplace(
+    local: torch.Tensor, shared: torch.Tensor, name: LayerNameType
+) -> None:
+    # Declare local mutated to order its consumers after the side-stream wait.
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if _use_side_stream(local.shape[0], moe.overlap_max_rows):
+        moe.done.wait()
+        local.record_stream(torch.cuda.current_stream())
 
 
 def _fork_fake(
@@ -334,6 +469,22 @@ def _join_inplace(
 
 
 direct_register_custom_op(op_name="ml5_fork", op_func=_fork, fake_impl=_fork_fake)
+direct_register_custom_op(
+    op_name="ml5_mark",
+    op_func=_mark,
+    fake_impl=_mark_fake,
+)
+direct_register_custom_op(
+    op_name="ml5_late_fork",
+    op_func=_late_fork,
+    fake_impl=lambda shortcut, mark, latent, name: _fork_fake(shortcut, latent, name),
+)
+direct_register_custom_op(
+    op_name="ml5_late_join_inplace",
+    op_func=_late_join_inplace,
+    mutates_args=["local"],
+    fake_impl=lambda local, shared, name: None,
+)
 direct_register_custom_op(
     op_name="ml5_prefill_shared_reduce",
     op_func=_prefill_shared_reduce,
@@ -384,6 +535,12 @@ class MistralLatentMoE(nn.Module):
             force_fp32_compute=True,
             prefix=f"{prefix}.gate",
         )
+        if (
+            rdna_decode.GFX1151
+            and envs.VLLM_ROCM_ML5_GFX1151_ROUTER_BF16
+            and self.gate.allow_fp32_router_gemm
+        ):
+            self.gate.quant_method = _BF16RouterMethod()
         self.router_biases = (
             nn.Parameter(torch.empty(num_experts, dtype=torch.float32))
             if getattr(config, "use_load_balancing_bias", True)
@@ -490,6 +647,37 @@ class MistralLatentMoE(nn.Module):
             and parallel.world_size_across_dp == 2
             and parallel.prefill_context_parallel_size == 1
         )
+        side_experts = (
+            rdna_decode.GFX1151
+            and has_shortcut
+            and not parallel.use_ubatching
+            and parallel.world_size_across_dp == 1
+            # BF16 experts reduce into the workspace lane that the mixer uses.
+            and not isinstance(
+                self.experts.routed_experts.quant_method, UnquantizedFusedMoEMethod
+            )
+        )
+        self.late_overlap = (
+            side_experts
+            and uses_wide_residual
+            and envs.VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP
+        )
+        self.early_fork = self.late_overlap and envs.VLLM_ROCM_ML5_GFX1151_EARLY_FORK
+        # The MTP draft layer runs eagerly, so its fork can precede the attention.
+        self.draft_overlap = (
+            side_experts
+            and not uses_wide_residual
+            and envs.VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP
+        )
+        if self.late_overlap or self.draft_overlap:
+            self.overlap_max_rows = 32
+            self._register_side_stream(vllm_config, prefix)
+        if self.late_overlap:
+            logger.info_once("gfx1151 ML5 routed experts replay beside the mixer")
+            if self.early_fork:
+                logger.info_once("gfx1151 ML5 expert fork precedes the GDP input")
+        if self.draft_overlap:
+            logger.info_once("gfx1151 ML5 draft experts replay beside the attention")
         if self.overlap:
             self.overlap_max_rows = (
                 64
@@ -504,14 +692,7 @@ class MistralLatentMoE(nn.Module):
                 and vllm_config.num_scheduled_spec_tokens == 1
             ):
                 self.overlap_max_rows = 128
-            self.name = prefix
-            layers = vllm_config.compilation_config.static_forward_context
-            if prefix in layers:
-                raise ValueError(f"Duplicate layer name: {prefix}")
-            layers[prefix] = self
-            self.side = aux_stream()
-            self.start = torch.cuda.Event()
-            self.done = torch.cuda.Event()
+            self._register_side_stream(vllm_config, prefix)
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
@@ -521,6 +702,19 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results
             and not (self.merge_reductions or self.prefill_overlap),
         )
+
+    def _register_side_stream(self, vllm_config: VllmConfig, prefix: str) -> None:
+        self.name = prefix
+        layers = vllm_config.compilation_config.static_forward_context
+        if prefix in layers:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        layers[prefix] = self
+        self.side = aux_stream()
+        self.start = torch.cuda.Event()
+        self.done = torch.cuda.Event()
+
+    def mark(self, normed: torch.Tensor, ordered: bool = False) -> torch.Tensor:
+        return torch.ops.vllm.ml5_mark(normed, _encode_layer_name(self.name), ordered)
 
     def local_route(
         self,
@@ -535,10 +729,12 @@ class MistralLatentMoE(nn.Module):
         x, _ = self.routed_expert_down_proj(down_proj_input)
         return self.experts(x, gate_input)
 
+    def project_up(self, routed: torch.Tensor) -> torch.Tensor:
+        return self.routed_expert_up_proj(self.routed_expert_norm(routed))[0]
+
     def fork(self, shortcut: torch.Tensor) -> torch.Tensor:
-        return torch.ops.vllm.ml5_fork(
-            shortcut, self.latent_size, _encode_layer_name(self.name)
-        )
+        width = shortcut.shape[-1] if self.draft_overlap else self.latent_size
+        return torch.ops.vllm.ml5_fork(shortcut, width, _encode_layer_name(self.name))
 
     def forward(
         self,
@@ -546,8 +742,17 @@ class MistralLatentMoE(nn.Module):
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
         local: torch.Tensor | None = None,
+        mark: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if local is not None:
+        if mark is not None:
+            name = _encode_layer_name(self.name)
+            local = torch.ops.vllm.ml5_late_fork(
+                router_input, mark, self.latent_size, name
+            )
+            shared = self.shared_experts(ffn_input)
+            torch.ops.vllm.ml5_late_join_inplace(local, shared, name)
+            routed = local
+        elif local is not None:
             shared = self.shared_experts(ffn_input)
             if self.prefill_overlap:
                 shared = torch.ops.vllm.ml5_prefill_shared_reduce(
@@ -568,7 +773,8 @@ class MistralLatentMoE(nn.Module):
             shared = merged[split:].view_as(shared)
         elif self.overlap:
             routed = tensor_model_parallel_all_reduce(routed)
-        routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
+        if local is None or not self.draft_overlap:
+            routed = self.project_up(routed)
         if local is None and not self.merge_reductions:
             shared = self.shared_experts(ffn_input)
             if self.prefill_overlap:

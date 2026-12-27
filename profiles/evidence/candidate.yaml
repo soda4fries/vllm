@@ -1,0 +1,866 @@
+candidate: strix-trunk
+base: f7e5db286004f94675fd99641767f5e58275b81b
+vllm_tree: 0a003f89240f33b1015d134cd41dfef857b44267
+starts: 3
+parity:
+- natural
+- forced rejection
+status: Strix v3 c1 parity passed on Released and Mixed. The mx6g5 v3 combination awaits served checks and formal quality. Mixed-max mx6 UNQUALIFIED.
+release: e63f1fd760c3ad0786923bc0f691ec410c9d5b50
+image: docker.io/vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d
+model: /hf/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2
+env:
+  VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '0'
+  VLLM_ROCM_ML5_MIXED_MAX: 'off'
+  VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '0'
+  VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '0'
+  HF_HUB_OFFLINE: '1'
+  NC48_R9700_DRAFT_VOCAB: null
+  NC48_R9700_MTP_DEPTH: '0'
+  NC48_STRIX_GDP_WARMUP: '16'
+  PYTORCH_HIP_ALLOC_CONF: expandable_segments:True
+  ROCPROFILER_REGISTER_ENABLED: '0'
+  VLLM_DISABLE_COMPILE_CACHE: '1'
+  VLLM_MISTRAL_BF16_FLYDSL: '0'
+  VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: '@SRC@/profiles/vocab65536.json'
+  VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: '1'
+  VLLM_MISTRAL_GFX1151_W2_ZSKIP: '1'
+  VLLM_MISTRAL_GFX1201_W2_ZSKIP: '0'
+  VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+  VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '0'
+  VLLM_MISTRAL_GFX950_MOE_PREFILL: 'off'
+  VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '0'
+  VLLM_MISTRAL_MTP_SUFFIX_ASSIST: '0'
+  VLLM_MISTRAL_WIDE_RES_FLYDSL: '0'
+  VLLM_RELOAD_MODE: layerwise
+  VLLM_ROCM_GFX1201_PACKED_HEAD: '0'
+  VLLM_ROCM_GFX950_LARGE_AR: '0'
+  VLLM_ROCM_LOSSLESS_PACK: '1'
+  VLLM_ROCM_ML5_GDP_PREFILL: '1'
+  VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '1'
+  VLLM_ROCM_ML5_GFX1151_INT4_WMMA: '1'
+  VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: '1'
+  VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: '1'
+  VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN: null
+  VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_INDEXER_ALL_FIT: '0'
+  VLLM_ROCM_ML5_INDEXER_PREFILL: sampled
+  VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+  VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: '0'
+  VLLM_ROCM_ML5_MX4_FUSED_RELU2: null
+  VLLM_ROCM_ML5_MX4_WIDE: null
+  VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: null
+  VLLM_ROCM_ML5_MX8_WIDE_GDP: null
+  VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: null
+  VLLM_ROCM_ML5_OVERLAP_128: '0'
+  VLLM_ROCM_ML5_OVERLAP_64: '0'
+  VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+  VLLM_ROCM_ML5_TP1_H24_PIPELINE: '0'
+  VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+  VLLM_ROCM_ML5_WIDE_PREFILL: '1'
+  VLLM_ROCM_RDNA_ALLREDUCE_LARGE: null
+  VLLM_ROCM_RDNA_INVARIANT: '0'
+  VLLM_ROCM_RDNA_SORTED_PREFILL: '1'
+  VLLM_ROCM_USE_AITER: '0'
+  VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: '1'
+  VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: '134217728'
+  VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: '64'
+  VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: '1'
+  VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: '1'
+  VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: '1'
+  VLLM_ROCM_ML5_GFX1151_EVIDENCE_WARMUP: '1'
+  VLLM_ROCM_ML5_DRAFT_SHORTLIST: '1'
+  VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '1'
+  VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: '1'
+  GPU_MAX_HW_QUEUES: null
+  VLLM_TRITON_FORCE_FIRST_CONFIG: null
+  VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: null
+  VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '0'
+  VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '0'
+  VLLM_ROCM_ML5_GFX1151_TREE4: '0'
+  VLLM_ROCM_ML5_GFX1151_DRAFT_PASS: '0'
+  VLLM_ROCM_ML5_DRAFT_MX4: '0'
+rows:
+  mixed-ar:
+    config: profiles/evidence/mixed-ar.yaml
+    tp: 1
+    mtp: 0
+    concurrency: 1
+    phase: ar
+    client: ar
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '0'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: '0'
+      VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: '0'
+      VLLM_ROCM_ML5_DRAFT_SHORTLIST: '0'
+      VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '0'
+      VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: '0'
+      VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: '0'
+      VLLM_ROCM_ML5_GFX1151_INT4_WMMA: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: '0'
+      VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '0'
+      VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixed-c1-natural:
+    config: profiles/evidence/mixed-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: natural
+    client: natural
+    env:
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixed-c1-forced:
+    config: profiles/evidence/mixed-c1-forced.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: forced
+    client: forced
+    env:
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixed-c1-general:
+    config: profiles/evidence/mixed-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: general
+    env:
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  mixed-c1-code:
+    config: profiles/evidence/mixed-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: code
+    env:
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+  mixed-c16-natural:
+    config: profiles/evidence/mixed-c16.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: natural
+    client: natural
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixed-c16-forced:
+    config: profiles/evidence/mixed-c16-forced.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: forced
+    client: forced
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixed-c16:
+    config: profiles/evidence/mixed-c16.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: time
+    client: c16
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  mixedmax-ar:
+    config: profiles/evidence/mixed-ar.yaml
+    tp: 1
+    mtp: 0
+    concurrency: 1
+    phase: ar
+    client: ar
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '0'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: '0'
+      VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: '0'
+      VLLM_ROCM_ML5_DRAFT_SHORTLIST: '0'
+      VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '0'
+      VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: '0'
+      VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: '0'
+      VLLM_ROCM_ML5_GFX1151_INT4_WMMA: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: '0'
+      VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '0'
+      VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+      VLLM_ROCM_ML5_MIXED_MAX: mx6
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixedmax-c1-natural:
+    config: profiles/evidence/mixed-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: natural
+    client: natural
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixedmax-c1-forced:
+    config: profiles/evidence/mixed-c1-forced.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: forced
+    client: forced
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mixedmax-c1-general:
+    config: profiles/evidence/mixed-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: general
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  mixedmax-c1-code:
+    config: profiles/evidence/mixed-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: code
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX4_WIDE: '1'
+      VLLM_ROCM_ML5_MX4_WIDE_CACHE_LAYERS: '16'
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '1'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6
+    extra_args:
+    - --no-enable-prefix-caching
+  late16-ar:
+    config: profiles/evidence/late16-ar.yaml
+    tp: 1
+    mtp: 0
+    concurrency: 1
+    phase: ar
+    client: ar
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: '0'
+      VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: '0'
+      VLLM_ROCM_ML5_DRAFT_SHORTLIST: '0'
+      VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '0'
+      VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: '0'
+      VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: '0'
+      VLLM_ROCM_ML5_GFX1151_INT4_WMMA: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: '0'
+      VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '0'
+      VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  late16-c1-natural:
+    config: profiles/evidence/late16-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: natural
+    client: natural
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  late16-c1-forced:
+    config: profiles/evidence/late16-c1-forced.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: forced
+    client: forced
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  late16-c1-general:
+    config: profiles/evidence/late16-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: general
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  late16-c1-code:
+    config: profiles/evidence/late16-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: code
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+  late16-c16-natural:
+    config: profiles/evidence/late16-c16.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: natural
+    client: natural
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  late16-c16-forced:
+    config: profiles/evidence/late16-c16-forced.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: forced
+    client: forced
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  late16-c16:
+    config: profiles/evidence/late16-c16.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: time
+    client: c16
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP: '1'
+      VLLM_ROCM_ML5_MX8_WIDE_GDP_CACHE_LAYERS: '8'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  released-ar:
+    config: profiles/evidence/released-ar.yaml
+    tp: 1
+    mtp: 0
+    concurrency: 1
+    phase: ar
+    client: ar
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: '0'
+      VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: '0'
+      VLLM_ROCM_ML5_DRAFT_SHORTLIST: '0'
+      VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '0'
+      VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: '0'
+      VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: '0'
+      VLLM_ROCM_ML5_GFX1151_INT4_WMMA: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: '0'
+      VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '0'
+      VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  released-c1-natural:
+    config: profiles/evidence/released-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: natural
+    client: natural
+    env:
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  released-c1-forced:
+    config: profiles/evidence/released-c1-forced.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: forced
+    client: forced
+    env:
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  released-c1-general:
+    config: profiles/evidence/released-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: general
+    env:
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  released-c1-code:
+    config: profiles/evidence/released-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: code
+    env:
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+  released-c16-natural:
+    config: profiles/evidence/released-c16.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: natural
+    client: natural
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  released-c16-forced:
+    config: profiles/evidence/released-c16-forced.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: forced
+    client: forced
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  released-c16:
+    config: profiles/evidence/released-c16.yaml
+    tp: 1
+    mtp: 1
+    concurrency: 16
+    phase: time
+    client: c16
+    env:
+      NC48_STRIX_GDP_WARMUP: '16'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  mx6g5-ar:
+    config: profiles/evidence/released-ar.yaml
+    tp: 1
+    mtp: 0
+    concurrency: 1
+    phase: ar
+    client: ar
+    env:
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTER_BF16: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4: '0'
+      VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP: '0'
+      VLLM_ROCM_ML5_DRAFT_SHORTLIST: '0'
+      VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '0'
+      VLLM_MISTRAL_GFX1151_MQA_DECODE_TWIN: '0'
+      VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS: '0'
+      VLLM_ROCM_ML5_GFX1151_INT4_WMMA: '0'
+      VLLM_ROCM_ML5_GFX1151_ROUTE_BATCH: '0'
+      VLLM_ROCM_ML5_GFX1151_PACKED_SCALES: '0'
+      VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '0'
+      VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+      VLLM_ROCM_ML5_MX4_FUSED_RELU2: '0'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6g5
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mx6g5-c1-natural:
+    config: profiles/evidence/released-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: natural
+    client: natural
+    env:
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6g5
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mx6g5-c1-forced:
+    config: profiles/evidence/released-c1-forced.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: forced
+    client: forced
+    env:
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+      VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6g5
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 16
+    output_tokens: 256
+  mx6g5-c1-general:
+    config: profiles/evidence/released-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: general
+    env:
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6g5
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    prompts: 30
+    output_tokens: 256
+  mx6g5-c1-code:
+    config: profiles/evidence/released-c1.yaml
+    tp: 1
+    mtp: 3
+    concurrency: 1
+    phase: time
+    client: code
+    env:
+      VLLM_ROCM_ML5_GFX1151_ADAPT_ROWS: '1'
+      VLLM_ROCM_ML5_GFX1151_RUNNER_UP: '1'
+      VLLM_ROCM_ML5_GFX1151_GDP_STATELOG: '1'
+      VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP: '1'
+      NC48_STRIX_GDP_WARMUP: '1'
+      VLLM_ROCM_ML5_MIXED_MAX: mx6g5
+      VLLM_ROCM_ML5_GFX1151_EARLY_FORK: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+sha256:
+  tests/models/mistral/test_mistral_large5_amd_moe_overlap.py: 3cc0abeaf61a3301ef6ab37f552d7fce7b48e862f353ee15b78ddeb4938d8bbd
+  tests/models/mistral/test_ml5_strix_dispatch.py: 1d0bd057a2bb580720a527ca532299f771690d6c780a5dc4ceb5246791114312
+  tests/models/mistral/test_mistral_large5_amd_adapt_guard.py: dc3168c1fc38aad910b20a45532a609cb7970c8e6513feb8fdee206bf8cf601d
+  tests/models/mistral/test_mistral_large5_amd_dense_max.py: c862c3ce6d338d5bd5760ee653ed6060dd4d489849ca755dee93332f3dafee46
+  tests/models/mistral/test_ml5_adapt_rows.py: 7c83fff7aefa77e2fe9169eb1696dd34d327bdebcf32c47ca3b47dd9c4a81a98
+  tests/v1/structured_output/test_backend_guidance.py: 99cb19d73df35cd9b34ed1ab4db4c3d1067de555c7b0d628019e3271c2fc130e
+  vllm/config/vllm.py: 4f39e4ae14e287ae3cdbbe2f06d73deb535113c926c9c216952a26afd2ef0124
+  vllm/model_executor/kernels/linear/mxfp4/rdna_mx4_exact.py: 43e60a0bad79080f365e28d0825fd642c537481e7c244a633d583c74baed0317
+  vllm/model_executor/kernels/linear/mxfp4/rdna_mx_copy.py: 6b95bdb86b678dd30b7489e79d6f3dde661f2c17614cdf1abd714754f43fda3a
+  vllm/model_executor/kernels/linear/mxfp8/rdna.py: 67d12071ce926af720017429e2433d0a2ac63b4c53191830e81a0bb262a23e89
+  vllm/model_executor/layers/lossless_pack/__init__.py: d8cb90485d8a74a06a270c364c3011086d1307af7d3e1441f9414bd302fc85f9
+  vllm/models/mistral/mistral_large5/amd/adapt_rows.py: 1292369b51a43106caa43f6eb2935300313b714c4d95c0e9ff3c14efe30b4d43
+  vllm/models/mistral/mistral_large5/amd/dense_max.py: bc67eadade29adfa987d6fa06c2a3eb128b3208d3e0d836e2e616ada79869f6d
+  vllm/models/mistral/mistral_large5/amd/runner_up.py: 45bf0e299ae56ff3009a74e51d7ed596e5e6e2002ee7e5c3bc74baf1da62bdc8
+  vllm/v1/attention/ops/rocm_aiter_mla_sparse.py: cd8462f1113418c8724d39f2fd40610abaf75ac5d9100ec49ba06027ce533c2c
+  vllm/v1/structured_output/__init__.py: b2450ae619f7b86d6e83e84808fca52f9e5c62852b5f02e847783192d3eb3390
+  vllm/v1/structured_output/utils.py: 3c792361b0423f71785ee9173a46f3aac5c1c9581bdfd824e961dabd2ed9a066
+  vllm/v1/worker/gpu/model_runner.py: 47aa0769ca2c559077b37d33f5c4a58ff6732608c2de1afab3234c72640c7772
+  vllm/v1/worker/gpu/spec_decode/utils.py: ba090fff60553a4a595a3db2e05e0e96f6335e3e5a5a42cf87fafee79e16179c
+  profiles/evidence/audit.py: 56a0eeb0712f00fe66af7bc5b31166dc540df1935a15a33181f8dbb02e38a8e0
+  profiles/evidence/late16-ar.yaml: 4d0f055e381d6927707542bbea08c907c86a6eb8aee4fb8f379fffe274473e53
+  profiles/evidence/late16-c1-forced.yaml: f1291823d248a89e2b2c62ac2633bcbc5155180a3f423716ae871840ed02fde7
+  profiles/evidence/late16-c1.yaml: b1d9dc3ea07f0609a6b1056c3f9bc1ad72ef9c155a3f95cb773b7c2fe3ed0642
+  profiles/evidence/late16-c16-forced.yaml: 697cce5c5f855b2602070d2de285a3bf1228d6d412c2fe14a0100a249dc2c242
+  profiles/evidence/late16-c16.yaml: 33f2251104a7d16e52769ac2b5f79b2d52568f18dcd8ae2e65bf741e62b25c57
+  profiles/evidence/mixed-ar.yaml: 4d4c11c70cca3e06a6ce0577e862dec2e70d17b7fc16f9b70083073ebd1d3ae5
+  profiles/evidence/mixed-c1-forced.yaml: 5751023b43b09ffb86003370b09cb9fcda0b0fa415eea4ed92da5a29d7ba8207
+  profiles/evidence/mixed-c1.yaml: 8550689d60daacd33299dbf6fd4adcca39c7ec80837742aed51dee0f95bd6010
+  profiles/evidence/mixed-c16-forced.yaml: 4c0f40d9093a45b2633bee2f8eb439fe3252d49430a48c3e9533a7d275d388d5
+  profiles/evidence/mixed-c16.yaml: 17e719c02ac3ea8a43c6ab5973b71c3f61571c232f2b431855205748315cd813
+  profiles/evidence/released-ar.yaml: 9fe83c63df8acd73c61544b2583cc81ce992f78c0cd8e069813eba4e6fda1865
+  profiles/evidence/released-c1-forced.yaml: 76d8c49b11dd4364e0b2a95252184a745b90fb66b6d1552819a7429ac8b50b2c
+  profiles/evidence/released-c1.yaml: ba7719086bc5f60486eb5d5f52859a8f503b62e9313dbe44de14a39921581d2c
+  profiles/evidence/released-c16-forced.yaml: 0e15454c28a424691b7f2d22f17ebf149547dfb5ce43da07346048a3946cdacd
+  profiles/evidence/released-c16.yaml: 9b2292d67a7259769e08220bcd1e62da735671e8335b9dda1ecec5f6c5ec9027
+  profiles/evidence/render.py: c4b173e5a72144ac2c5b2309ff26e15dcd15078cfee785cd91892dc3f5acf6f9
+  profiles/train/mixed-c16.yaml: 89855dbe28916cc445ca2112b091a7ae1b8f80b607795cb6e813ac0909d2f7a0
+  profiles/train/render.py: 0a304b92f97118b77868fa14368342ac73d924668eecdfa7c2502b44fdfe0bd1
+  profiles/vocab65536.json: 1604bb31e7b85c5962e4d9ba65298100b7e07f9f010b82d438656d8958be0b25
+  tools/check_strix_evidence.py: 6a8bb47de42038b45c9d7429f970de5b63699ea2fb85534926dc68e9005ab894
+  tools/check_strix_prefill.py: ecec876a03b4df9c8c070935058bfe2b59c15d7618aa8980429ed8bff6af84db
+  tools/check_strix_stack.py: 5154b873d25ffa8c7d56094a4c12836d11899adccaa3f79e6bf57fa1d918d368
+  vllm/envs.py: 7eab47dace089d04726f3aa5892d2633393753b9372fdd3dcbf053c5e966be11
+  vllm/model_executor/kernels/linear/mixed_precision/rdna_hybrid_w4a16.py: 34944403e04c27a13297983eab7cb9f907887002908b43edf6f57ef6c88b27c5
+  vllm/model_executor/kernels/linear/mixed_precision/rdna_int4_shortlist_gfx1151.py: b8fadfe855b09a6ab8011e45de77ae2e540b6e9ff14e2a1f39546265bc75357d
+  vllm/model_executor/kernels/linear/mixed_precision/rdna_int4_wmma_gfx1151.py: fbee9a9b56f9c942ddec3cdc05abd6f1132e892c019533fbf2acc4c6d4eb22c2
+  vllm/model_executor/kernels/linear/mxfp4/rdna_mx4_wide.py: fb8d71142eb5ed157e2b550d7bdbcd0dc5b9f9216bb2514cb2795c8de6bdf5b5
+  vllm/model_executor/kernels/linear/mxfp8/rdna_bf16_prefill.py: 238bcc2d3298f15890dfabc4a4c05fb21b1275eee443523247548b567b4f9626
+  vllm/model_executor/kernels/linear/mxfp8/rdna_mx4_dense.py: dec876bd9403c057b2d2c646c934fb7e3353235b654f7d9299e2213c99eaa15a
+  vllm/model_executor/layers/fused_moe/modular_kernel.py: ae47249d5c59cf3342c65141c9277084101786a5f21f2c06b3b56dfc95126df2
+  vllm/model_executor/layers/fused_moe/router/rocm_fp32_router_gemm.py: 6cb4e5d6d53cd2d82c79f2d7615b3d2ef97904debd4e34d506cab6ad94788ee2
+  vllm/models/mistral/mistral_large5/amd/dense_mixed.py: df457d763b196f3aa1d00a7b329bf86ce3a3236dbccad702e135f941d7115b8f
+  vllm/models/mistral/mistral_large5/amd/mlp.py: e6674ab3859d653f769d08507a29ab1cf1f1c1ff4245f12293fefdd9a301c016
+  vllm/models/mistral/mistral_large5/amd/model.py: 2e52c7afdf47a644b2c639aaa374b0ff01f270644d781aad782317ec87c4975c
+  vllm/models/mistral/mistral_large5/amd/moe.py: 39aa27fc79c7b9b05902a8c85767347d51fea0c22d2866e56f3a8cf38078c9ba
+  vllm/models/mistral/mistral_large5/amd/mtp.py: d166c3a1b2abb530d2d0a59f39d89969444af131c8a09e4ef4ce703a7215ee34
+  vllm/models/mistral/mistral_large5/amd/mxfp4_routed_experts.py: ad4c090c83c6b1db37e002430df0d17671a021c694781d52b0c68520776e188b
+  vllm/models/mistral/mistral_large5/amd/rdna_decode.py: e67a2096c78dc6030f68185d03412592aba4b64f1f0ab2bb31192895b3c865bb
+  vllm/models/mistral/mistral_large5/amd/rdna_draft_exact.py: 5fca95f62796d506d41033b4e5ec4d7187f382b3b39d93ca004969d327196d65
+  vllm/models/mistral/mistral_large5/amd/rdna_mxfp4.py: 1a18312753c9be39f18df11763c8eb64b63f80d8bbb4e4e79e887244a15b9cdf
+  vllm/models/mistral/mistral_large5/amd/rdna_mxfp4_flydsl.py: c1b9e6f540afe3ba160f555c052938688704c698c4c64bfc0178c40a9a9993eb
+  vllm/models/mistral/mistral_large5/amd/rdna_mxfp4_packed_scales_gfx1151.py: b87bc238c02531d88573e018a87a1e1ff27432ccc0a2b5bd79d06df4412e9ae4
+  vllm/models/mistral/mistral_large5/amd/rdna_mxfp4_zskip_gfx1151.py: 9cf8d66b2a0a50694b3669614448e5904dd95074b6bbf4cda1dca098d203aad8
+  vllm/models/mistral/mistral_large5/amd/rdna_router_gfx1151.py: 2dd33465bfafb007c0ba9f5300b018fed2b69ae6419f0dde77869a6b498dcb8c
+  vllm/models/mistral/mistral_large5/amd/sparse_mqa.py: 6fef3844bbeaee13791b1936bc160e25cb810c3962537899030815ced5ab5439
+  vllm/v1/worker/gpu/warmup.py: 3a9e7b5724ed7e68591e7f21e3eaab0d70de3a9bcfc3cb829ede2937bb618eb5
+  vllm/config/compilation.py: 1efa41aa77253351e89bc1638ebfd41f8ec5905b0222a6603ea4126f5c296e3e
+  vllm/model_executor/layers/fused_moe/router/gate_linear.py: 003976b7493257bdf3512d987495c0829d3da1ca59d45e0189d8cbbf44f8e9a9
+  vllm/models/mistral/mistral_large5/amd/certified_head_strix.py: 3cca59c95f2d6f626016936948458c51982429611d5bc845bb9594930fa04149
+  vllm/models/mistral/mistral_large5/amd/draft_mx4.py: 348bf54940ac3abba8d49c6fb5f8348166ced1e4cc12fb5bb4c7faf07d1db3e5
+  vllm/models/mistral/mistral_large5/amd/gdp.py: 482323d7a328a2ef2c3e69c9a729de3fb1c55505a963e377c6d182d96d2ede3e
+  vllm/models/mistral/mistral_large5/amd/indexer.py: 8efbb2489d091cdb30dac69389c2b6ff510e47dbf58668bb338d140e726a5ca7
+  vllm/models/mistral/mistral_large5/amd/rdna_gdp_statelog.py: b20ce935725cab3b17bfd519f9a4dbce34e04b7a075fff4a609af98c8d6912d2
+  vllm/models/mistral/mistral_large5/amd/rdna_gdp_statelog_flydsl.py: d03b2cd618b372af671a347676e299f6d85fed1d40e4da2f86fa75adefe363f0
+  vllm/models/mistral/mistral_large5/amd/tree4.py: fe90e854df36b859975d8c581d4c30d7a4da7f9a16f3c92b5ccca21687c7e08d
+  vllm/models/mistral/mistral_large5/amd/tree4_runtime.py: 9372f11016e6e2199d797d6bbd6cba503c59e81fcf832d0f6dca11527587e1b1
+  vllm/v1/worker/gpu/spec_decode/mtp/config.py: bab82dfcba1835acc6ca139c78a3b1f66c93501b195295605cc1f1cdad4b2ccf
+sources:
+- f845d0a5e4862f8b1d7be30c15b47575cf8d6231
+- 940dfc2b1058c4c46b170cd447f5dab7d8d8e0ce
+- bd9ce8332e7a9054119385e0a04a0c1a5b0c4f8d
+- 13c895662d812d16dd46564b15f31af55548039a
+- 0c8cc5604708b1743e3966afd6d5caeb8f48389c
+- 2f2aa8eaad2f2301975ec3410600776b17bdc9af
+- 9edb6b923e5693e8cb97a3455cf9e0b69eed3599
+- 7024a3fbb946677ffde201cc1b6f24bb751ceb64
+- da6de6fb219339b103c8688edf31a8674c34464c
+- cd67eb34c1472399c7cdb549d4ffa2b63ba153e9
+- e5acd36cb7c73edb3ff35d4ca2bddb8434362fc5
+- 05d35f84f7025475a64e06be8419d87514d5e931
+- 60db4f56635a6e51c146e2cd811f3d951b6dc15e
+- 25feaa116800c8dde0f8f5400f8484a1c7e3f019
+- 51af28236959a3ed0910cb0ffe43093343ff5596
+- b5548b3a5d23b20a2ba66af39d1ea6b114d0b12c
+- e060de044ae73c1b727c0e227b650523cba2a938
+- de2eaecc32c6ce6e14e42bf36d283c152fbb3416
+- a9e08b06378fc0753b77aa91dc33990432d77c1b
+- ceb15ea510f1e27b18e71765152d4501560b2444
+- 4e6b1ba430357e68566b237cd16125dbb418cd59
+- 777e792b576b3c1a6cf09cae1c5a62b3002d8802
+base_verification_only:
+  k56-4-strixc16:
+    commit: b2be958f4358ee89ddc1ffabac28af6086e75a9f
+    report_sha256: b6527328cc6fa722a4f864e153d1d728865628b3a4d0cbf301a0a68974667019
+  k56-5-strixpf:
+    commit: d6d5f43466b068428d8885524be97131d516c585
+    report_sha256: 8a1394130056bf8e2f34ae01321c052946fcee00314a7a8bac56de24346a13ec

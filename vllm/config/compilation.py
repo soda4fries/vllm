@@ -968,6 +968,11 @@ class CompilationConfig:
         "vllm::nemotron_shortcut_sdsa_indexer",
         "vllm::mistral_large5_gdp_attention",
         "vllm::mistral_large5_amd_gdp_attention",
+        *(
+            ["vllm::mistral_large5_amd_tree4_indexer"]
+            if envs.VLLM_ROCM_ML5_GFX1151_TREE4
+            else []
+        ),
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",

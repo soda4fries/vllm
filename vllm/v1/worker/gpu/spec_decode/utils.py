@@ -8,6 +8,7 @@ import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.structured_output.utils import DraftsWithRunnerUp
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -61,6 +62,7 @@ class DraftTokensHandler:
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
         self._spec_decode_req_ids: Iterable[str] | None = None
+        self._runner_up: tuple[str, int, int, np.ndarray] | None = None
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
         # get_draft_tokens is only called for the most recently executed
@@ -100,6 +102,19 @@ class DraftTokensHandler:
         for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
             self._draft_tokens_by_req[req_id] = (row, copy)
 
+    def replace(
+        self,
+        req_id: str,
+        draft_tokens: np.ndarray,
+        runner_up: tuple[int, int, np.ndarray] | None = None,
+    ) -> None:
+        """Newer drafts for one request, in pinned memory that the work queued so
+        far on the current stream fills. `runner_up`: see DraftsWithRunnerUp."""
+        event = torch.Event(blocking=True)
+        event.record()
+        self._draft_tokens_by_req[req_id] = (draft_tokens, _PendingCopy(event))
+        self._runner_up = None if runner_up is None else (req_id, *runner_up)
+
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
 
@@ -125,6 +140,13 @@ class DraftTokensHandler:
                 # Convert numpy view to list.
                 draft_token_ids.append(ids.tolist())
 
+        if self._runner_up is not None:
+            req_id, row, parent, token = self._runner_up
+            self._runner_up = None
+            if req_id in out_req_ids:
+                i = out_req_ids.index(req_id)
+                runner_up = (row, parent, int(token[0]))
+                draft_token_ids[i] = DraftsWithRunnerUp(draft_token_ids[i], runner_up)
         return DraftTokenIds(out_req_ids, draft_token_ids)
 
 

@@ -378,6 +378,8 @@ def rdna_mxfp4_experts(
     *,
     output: torch.Tensor | None = None,
     decode_w2: tuple[torch.Tensor, torch.Tensor] | None = None,
+    decode_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    decode_scales_m4: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     tokens, hidden = x.shape
     if not tokens:
@@ -390,7 +392,16 @@ def rdna_mxfp4_experts(
         from .rdna_mxfp4_zskip_gfx1151 import rdna_mxfp4_experts_zskip_gfx1151
 
         return rdna_mxfp4_experts_zskip_gfx1151(
-            x, w1, s1, *decode_w2, topk_ids, topk_weights, clamp_scale, output=output
+            x,
+            w1,
+            s1,
+            *decode_w2,
+            topk_ids,
+            topk_weights,
+            clamp_scale,
+            output=output,
+            packed_scales=decode_scales,
+            packed_scales_m4=decode_scales_m4,
         )
     nano_shape = (topk, hidden, w1.shape[0]) == (10, 768, 512)
     width = w1.shape[1]

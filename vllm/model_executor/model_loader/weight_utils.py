@@ -1603,6 +1603,12 @@ def finalize_model_weights(
         from vllm.model_executor.layers.lossless_pack import pack_model
 
         pack_model(model)
+    if envs.VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD:
+        from vllm.models.mistral.mistral_large5.amd.dense_mx8 import (
+            register_certified_mx8,
+        )
+
+        register_certified_mx8(model)
     if envs.VLLM_ROCM_GFX1201_PACKED_HEAD:
         from vllm.model_executor.layers.lossless_pack.gfx1201_head import (
             pack_target_head,

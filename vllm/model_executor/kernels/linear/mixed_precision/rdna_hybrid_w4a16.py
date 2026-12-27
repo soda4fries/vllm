@@ -21,6 +21,7 @@ from contextlib import AbstractContextManager, nullcontext
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -805,6 +806,15 @@ def _rdna_hybrid_w4a16_apply_impl(
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
+    if envs.VLLM_ROCM_ML5_GFX1151_INT4_WMMA and _on_gfx1151():
+        from . import rdna_int4_wmma_gfx1151 as int4_wmma
+
+        if int4_wmma.supports(x_2d, w_q, w_s, w_zp, group_size):
+            logger.info_once("Using gfx1151 FlyDSL INT4 WMMA at 9-16 rows")
+            with _profile_scope(f"flydsl_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
+                output = int4_wmma.int4_wmma(x_2d, w_q, w_s, w_zp)
+                return output if bias is None else output.add_(bias)
+
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
         output = triton_w4a16_skinny_fmt_gemm(
             a=_pad_activation_rows(x_2d),
@@ -1002,6 +1012,11 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
                 "_hybrid_w_scale_zp_carrier",
                 pack_scale_zp_carrier(w_s, getattr(layer, self.w_zp_name).data),
             )
+
+        if envs.VLLM_ROCM_ML5_DRAFT_SHORTLIST and _on_gfx1151():
+            from . import rdna_int4_shortlist_gfx1151 as shortlist
+
+            shortlist.attach(layer, *self._get_weight_params(layer))
 
     def apply_weights(
         self,

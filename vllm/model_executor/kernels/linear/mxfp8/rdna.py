@@ -19,6 +19,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+from ..mxfp4.rdna_mx_copy import lookup as decode_copy
 from .emulation import EmulationMxfp8LinearKernel
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
@@ -663,6 +664,8 @@ def _rdna_mxfp8_linear(
             return module.flydsl_mxfp8_sparse_down(
                 x, col_weight, col_scale, fast_scale=col_fast_scale
             )
+    if bias is None and (copy := decode_copy(weight, m)) is not None:
+        return copy(x)
     if m and _fixed_wmma(n, k, panel_weight is not None):
         from .rdna_wmma import _select_config, flydsl_mxfp8_wmma
 
@@ -776,6 +779,14 @@ if _ON_GFX1151 or _RDNA4:
     )
 
 
+def panels(data: torch.Tensor) -> torch.Tensor:
+    """Regroup row-major [N, K] values or [N, K / 32] scales by 16-row panels."""
+    n, k = data.shape
+    blocks = k // 32 if data.dtype == MXFP8_VALUE_DTYPE else k
+    tile = data.detach().reshape(n // 16, 16, blocks, -1)
+    return tile.transpose(1, 2).contiguous().view_as(data)
+
+
 class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
     """Keep E4M3 weights packed for decode. Expand on demand for prefill."""
 
@@ -815,9 +826,7 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
                 ("panel_weight", layer.weight),
                 ("panel_scale", layer.weight_scale),
             ):
-                tile = data.detach().reshape(n // 16, 16, k // 32, -1)
-                packed = tile.transpose(1, 2).contiguous().view_as(data)
-                layer.register_buffer(name, packed, persistent=False)
+                layer.register_buffer(name, panels(data), persistent=False)
         _prepare_wmma(layer)
         if (
             _ON_GFX1151

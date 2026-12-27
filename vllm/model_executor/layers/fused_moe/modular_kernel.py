@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, final
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -46,6 +47,8 @@ from vllm.v1.worker.ubatching import (
     dbo_yield,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     pass
@@ -1571,6 +1574,13 @@ class FusedMoEKernelModularImpl:
             from vllm._aiter_ops import rocm_aiter_ops
 
             if use_output_alias and rocm_aiter_ops.is_fused_moe_enabled():
+                fused_out = output_alias
+            elif (
+                use_output_alias
+                and envs.VLLM_ROCM_ML5_MOE_OUTPUT_ALIAS
+                and getattr(self.fused_experts, "reduces_into_output", False)
+            ):
+                logger.info_once("Routed experts reduce into the MoE output")
                 fused_out = output_alias
         elif use_output_alias:
             fused_out = output_alias

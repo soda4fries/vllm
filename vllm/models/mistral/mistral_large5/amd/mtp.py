@@ -37,7 +37,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral_large5.amd import is_rdna
+from vllm.models.mistral.mistral_large5.amd import is_rdna, rdna_draft_exact
 from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
     exclude_ml5_draft_latent_projections_without_fp8_scales,
 )
@@ -183,6 +183,22 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         rows: torch.Tensor | None = None,
         final_norm: RMSNorm | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        routed_in = local = None
+        width = (hidden_states if rows is None else rows).shape[0]
+        if (
+            isinstance(self.mlp, MistralLatentMoE)
+            and self.mlp.draft_overlap
+            and residual is None
+            and width <= self.mlp.overlap_max_rows
+        ):
+            # Routing reads the pre-attention residual, so it can start here. Wider
+            # batches keep the released order.
+            assert self.mlp.shortcut_norm is not None
+            routed_in = self.mlp.shortcut_norm(
+                hidden_states if rows is None else hidden_states.index_select(0, rows)
+            )
+            local = self.mlp.fork(routed_in)
+
         normed_bf16 = None
         if (
             final_norm is not None
@@ -215,17 +231,18 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             # The latent shortcut consumes the pre-attention residual. The
             # normal RMSNorm call donates its residual to the fused add op.
             norm = self.post_attention_layernorm
-            normed_ffn, residual = ir.ops.fused_add_rms_norm(
+            add_norm = getattr(norm, "exact_add", ir.ops.fused_add_rms_norm)
+            normed_ffn, residual = add_norm(
                 attn_out, residual, norm.weight.data, norm.variance_epsilon
             )
 
         if isinstance(self.mlp, MistralLatentMoE):
-            if self.has_shortcut:
+            if not self.has_shortcut:
+                routed_in = normed_ffn
+            elif routed_in is None:
                 assert shortcut_in is not None and self.mlp.shortcut_norm is not None
                 routed_in = self.mlp.shortcut_norm(shortcut_in)
-            else:
-                routed_in = normed_ffn
-            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in, local)
             if final_norm is not None:
                 return torch.ops.vllm.ml5_draft_add_norm(
                     routed_out,
@@ -433,6 +450,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         draft_quant_config = get_draft_quant_config(vllm_config)
         if draft_quant_config is not None:
+            extra = vllm_config.additional_config
+            if isinstance(extra, dict) and "ml5_dense" in extra:
+                # MTP inherits a copy of target overrides. Keep its native body.
+                draft_quant_config.online_quantization_config = None
             configure_quant_config(draft_quant_config, type(self))
             draft_load_config = (
                 speculative_config.draft_load_config or vllm_config.load_config
@@ -459,6 +480,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         finally:
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
+        # Only the eager draft: Inductor would trace these launches.
+        eager = getattr(self.model, "do_not_compile", False)
+        if envs.VLLM_ROCM_ML5_RDNA_DRAFT_EXACT and is_rdna() and eager:
+            rdna_draft_exact.install(self.model)
 
         # load_eagle_model installs the shared head or its quantized copy.
         if not GFX1201:
@@ -472,6 +497,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        if envs.VLLM_ROCM_ML5_DRAFT_MX4:
+            from vllm.models.mistral.mistral_large5.amd import draft_mx4
+
+            draft_mx4.install(
+                self.model, vllm_config.parallel_config.tensor_parallel_size
+            )
         extra = vllm_config.additional_config
         if not isinstance(extra, dict):
             extra = {}
@@ -581,6 +612,16 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         # Sorted IDs preserve first-index tie breaking without a full scatter.
         from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
+        if envs.VLLM_ROCM_ML5_DRAFT_SHORTLIST:
+            from vllm.model_executor.kernels.linear.mixed_precision import (
+                rdna_int4_shortlist_gfx1151 as shortlist,
+            )
+
+            ids = shortlist.greedy_ids(
+                self.lm_head, hidden_states, self.draft_vocab_ids
+            )
+            if ids is not None:
+                return ids
         logits = self.logits_processor(self.lm_head, hidden_states)
         return self.draft_vocab_ids[greedy_argmax(logits)]
 

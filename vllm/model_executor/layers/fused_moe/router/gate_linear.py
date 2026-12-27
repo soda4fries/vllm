@@ -562,9 +562,14 @@ def fp32_router_gemm_dispatch_impl(
             can_use_rocm_fp32_router_gemm,
             is_gfx1201_nano_router,
             rocm_fp32_router_gemm,
+            router_twins,
         )
         from vllm.platforms.rocm import get_cdna_version, on_gfx1151
 
+        if router_twins and (twin := router_twins.get(weight.data_ptr())) is not None:
+            logits = twin(x)
+            if logits is not None:
+                return logits
         # gfx1250's path (aiter tgemm) has no token limit.
         if (
             x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS

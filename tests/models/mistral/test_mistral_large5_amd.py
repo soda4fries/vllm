@@ -397,3 +397,76 @@ def test_mtp_tp2_draft_vocab(tmp_path):
     path.write_text(json.dumps(list(range(128))))
     with pytest.raises(ValueError, match="equally split"):
         load_draft_vocab(str(path), 256, 0)
+
+
+@pytest.mark.parametrize("k", [768, 1536, 2048, 3072])
+def test_gfx1201_mx8_tp2_shapes(k):
+    from vllm.models.mistral.mistral_large5.amd.gfx1201_mx8_kernel import check_shape
+
+    for n, head in ((131072, True), (9216, False)):
+        if k == 3072:
+            check_shape(n, k, head)
+        else:
+            with pytest.raises(ValueError, match="1024" if k % 1024 else "TP2"):
+                check_shape(n, k, head)
+    with pytest.raises(ValueError, match="TP2"):
+        check_shape(32768, 3072, True)
+
+
+def test_gfx1201_mx8_explicit_weight_only():
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.models.mistral.mistral_large5.amd.dense_policy import HEAD
+    from vllm.models.mistral.mistral_large5.amd.gfx1201_mx8 import (
+        PackedConfig,
+        PackedHead,
+    )
+
+    for activation in ({}, {"activation": "mxfp8"}, {"activation": None}):
+        args = QuantizationConfigArgs(targets={HEAD: {"weight": "mxfp8", **activation}})
+        cfg = PackedConfig(args)
+        if activation == {"activation": None}:
+            resolved = cfg.resolve_quant_method_cls(ParallelLMHead, HEAD)
+            assert resolved is not None and resolved[-1] is PackedHead
+        else:
+            with pytest.raises(ValueError, match="explicit null activation"):
+                cfg.resolve_quant_method_cls(ParallelLMHead, HEAD)
+
+
+def test_gfx1201_mx8_staged_selection():
+    from types import SimpleNamespace
+
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        quantized_lm_head_copy,
+    )
+
+    method = SimpleNamespace(
+        draft_source=torch.ones(64, 32, dtype=torch.bfloat16),
+        draft_source_rows=torch.arange(0, 128, 2),
+    )
+    with pytest.raises(ValueError, match="selection changed"):
+        quantized_lm_head_copy(
+            SimpleNamespace(quant_method=method),
+            QuantSpec(weight="int4_per_group_32_asym"),
+            local_rows=torch.arange(1, 128, 2),
+        )
+    assert not hasattr(method, "draft_source")
+    assert not hasattr(method, "draft_source_rows")
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_gfx1201_mx8_fake_op(head):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm.models.mistral.mistral_large5.amd.gfx1201_mx8_kernel import project
+
+    n = 131072 if head else 9216
+    dtype = torch.float32 if head else torch.bfloat16
+    with FakeTensorMode():
+        w = torch.empty((n, 3072), dtype=torch.float8_e4m3fn)
+        s = torch.empty((n, 96), dtype=torch.uint8)
+        for m in (0, 1, 4, 12, 48, 128):
+            x = torch.empty((m, 3072), dtype=torch.bfloat16)
+            out = project(x, w, s, arch="gfx1201", out_dtype=dtype, exact=False)
+            assert out.shape == (m, n) and out.dtype == dtype

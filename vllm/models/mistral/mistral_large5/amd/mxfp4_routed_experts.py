@@ -74,6 +74,7 @@ from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import aux_stream
 
 MX_BLOCK = 32
 
@@ -476,6 +477,8 @@ class MistralMxfp4FlydslExperts(MistralMxfp4TritonExperts):
 
 class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
     run_experts = staticmethod(rdna_mxfp4_experts)
+    # Every path writes the reduced tokens into the buffer it is given.
+    reduces_into_output = True
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -488,6 +491,21 @@ class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
         return weight_key == kMxfp4Static and activation_key is None
 
 
+class SideStreamOutputNoDPEP(MoEPrepareAndFinalizeNoDPEPModular):
+    """Keep the expert sum of a side stream out of the shared workspace.
+
+    The mixer on the main stream takes its scratch from the same lane.
+    """
+
+    def allocate_fused_expert_output(
+        self, shape, dtype, device, weight_and_reduce_impl
+    ) -> torch.Tensor | None:
+        del weight_and_reduce_impl
+        if torch.cuda.current_stream() != aux_stream():
+            return None
+        return torch.empty(shape, dtype=dtype, device=device)
+
+
 class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
     """Packed uint8 transport, or online BF16 -> MXFP4 with CPU staging."""
 
@@ -497,6 +515,8 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         super().__init__(moe)
         self.packed = packed
         self.decode_w2: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.decode_scales: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.packs_w1 = False
         self.experts_cls = MistralMxfp4TritonExperts
         if is_rdna():
             self.experts_cls = MistralMxfp4RdnaExperts
@@ -585,6 +605,34 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             is_scale_swizzled=False,
         )
 
+    def _pack_decode_scales(self, layer: RoutedExperts) -> None:
+        from .rdna_mxfp4_packed_scales_gfx1151 import pack_scales, w1_escapes
+
+        packed = pack_scales(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+        )
+        if packed is None:
+            if self.decode_scales is not None:
+                raise ValueError("Reloaded ML5 expert scales no longer pack")
+            init_logger(__name__).warning("ML5 expert scales do not pack, keeping E8M0")
+            return
+        *scales, kept = packed
+        packs_w1 = not w1_escapes(scales[0])
+        if self.decode_scales is None:
+            self.decode_scales = scales[0], scales[1]
+            self.packs_w1 = packs_w1
+        elif self.packs_w1 and not packs_w1:
+            raise ValueError("Reloaded ML5 W1 scales no longer pack")
+        else:
+            # Captured graphs hold these addresses across a layerwise reload.
+            for dst, src in zip(self.decode_scales, scales, strict=True):
+                dst.copy_(src)
+        init_logger(__name__).info_once("Using gfx1151 packed MXFP4 expert scales")
+        init_logger(__name__).debug("Expert scale rows kept as E8M0: %d", kept)
+
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
@@ -660,6 +708,11 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                     for dst, src in zip(self.decode_w2, decode_pair, strict=True):
                         dst.copy_(src)
                 init_logger(__name__).info_once("Using gfx1151 K-major W2 zero-skip")
+                if (
+                    envs.VLLM_ROCM_ML5_GFX1151_PACKED_SCALES
+                    or envs.VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4
+                ):
+                    self._pack_decode_scales(layer)
         elif (
             GFX1201
             and envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP
@@ -689,12 +742,29 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             experts = self.experts_cls(self.moe, self.moe_quant_config)
             if self.decode_w2 is not None:
                 experts.run_experts = partial(
-                    rdna_mxfp4_experts, decode_w2=self.decode_w2
+                    rdna_mxfp4_experts,
+                    decode_w2=self.decode_w2,
+                    decode_scales=(
+                        self.decode_scales
+                        if envs.VLLM_ROCM_ML5_GFX1151_PACKED_SCALES
+                        else None
+                    ),
+                    decode_scales_m4=(
+                        self.decode_scales
+                        if envs.VLLM_ROCM_ML5_GFX1151_PACKED_SCALES_M4 and self.packs_w1
+                        else None
+                    ),
                 )
             elif run_k_major is not None:
                 experts.run_experts = run_k_major
+            side_stream = GFX1151 and (
+                envs.VLLM_ROCM_ML5_GFX1151_MOE_OVERLAP
+                or envs.VLLM_ROCM_ML5_GFX1151_DRAFT_OVERLAP
+            )
             self.moe_kernel = mk.FusedMoEKernel(
-                MoEPrepareAndFinalizeNoDPEPModular(),
+                SideStreamOutputNoDPEP()
+                if side_stream
+                else MoEPrepareAndFinalizeNoDPEPModular(),
                 experts,
             )
         layer._already_called_process_weights_after_loading = True

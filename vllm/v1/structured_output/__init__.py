@@ -20,6 +20,7 @@ from vllm.v1.structured_output.backend_types import (
 )
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 from vllm.v1.structured_output.utils import (
+    DraftsWithRunnerUp,
     allocate_token_bitmask,
     strip_speculative_padding,
 )
@@ -481,7 +482,18 @@ class StructuredOutputManager:
         # After finishing with the structured-output grammar operations, we
         # convert to np.ndarray because that is much more efficient for
         # serialization and deserialization when sending this to GPU workers.
-        return bitmask_tensor.numpy()
+        bitmask = bitmask_tensor.numpy()
+        req_id = structured_output_request_ids[0]
+        drafts = scheduled_spec_decode_tokens.get(req_id)
+        if isinstance(drafts, DraftsWithRunnerUp):
+            # Only a lone request has one. Its row follows the parent, not the chain.
+            row, parent, token = drafts.runner_up
+            bitmask = bitmask.copy()
+            path = [*drafts[:parent], token]
+            own = self.grammar_bitmask(requests, [req_id], {req_id: path})
+            assert own is not None
+            bitmask[row] = own[len(path)]
+        return bitmask
 
     def accept_tokens(self, request: "Request", new_token_ids: list[int]) -> bool:
         """Advance grammar with accepted tokens. Returns False on rejection."""

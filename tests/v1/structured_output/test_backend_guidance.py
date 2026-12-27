@@ -20,6 +20,7 @@ from vllm.v1.structured_output.backend_guidance import (
     process_for_additional_properties,
 )
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
+from vllm.v1.structured_output.utils import DraftsWithRunnerUp
 
 TOKENIZER = "openai-community/gpt2"
 
@@ -177,6 +178,51 @@ def test_grammar_bitmask_with_specdec():
         )  # EOS not the final token
         grammar_bitmask(request, prompt[i:])  # EOS not present
         grammar_bitmask(request, prompt[i:] + [tokenizer.eos_token_id])
+
+
+def test_grammar_bitmask_of_a_runner_up_follows_its_parent():
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(tokenizer=TOKENIZER),
+        structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
+        speculative_config=SpeculativeConfig(model="[ngram]", num_speculative_tokens=3),
+    )
+    manager = StructuredOutputManager(vllm_config)
+    sampling_params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(regex="(a1|b2|c3)+")
+    )
+    sampling_params.structured_outputs._backend = "guidance"  # type: ignore[union-attr]
+    sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
+    request = Request(
+        "req",
+        prompt_token_ids=[tokenizer.eos_token_id],
+        sampling_params=sampling_params,
+        pooling_params=None,
+    )
+    manager.grammar_init(request)
+    assert request.structured_output_request is not None
+    while not request.structured_output_request._check_grammar_completion():
+        continue
+    a, b, c, one, two = (
+        tokenizer.encode(x, add_special_tokens=False)[0] for x in "abc12"
+    )
+
+    def rows(drafts: list[int]):
+        bitmask = manager.grammar_bitmask({"req": request}, ["req"], {"req": drafts})
+        assert bitmask is not None
+        return bitmask.copy()
+
+    for chain, runner_up, path in (
+        ([a, -1, -1], (2, 0, b), [b]),
+        ([a, one, -1], (3, 0, c), [c]),
+        ([a, one, -1], (3, 1, one), [a, one]),
+        ([a, two, -1], (3, 1, one), [a, one]),
+    ):
+        plain, own = rows(chain), rows(path)
+        got = rows(DraftsWithRunnerUp(chain, runner_up))
+        row = runner_up[0]
+        assert (got[row] == own[len(path)]).all()
+        assert (got[:row] == plain[:row]).all()
 
 
 @pytest.mark.parametrize("async_grammar", [True, False])
