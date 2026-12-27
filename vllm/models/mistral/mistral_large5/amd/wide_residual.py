@@ -27,6 +27,9 @@ if FUSED_WIDE:
         from . import wide_residual_flydsl_gfx950  # noqa: F401
     except ImportError:
         FUSED_WIDE = False
+DEFER_WRITE = FUSED_WIDE and envs.VLLM_ROCM_ML5_WRN_FAST == "flydsl"
+if DEFER_WRITE:
+    from . import gfx950_wrn_fast  # noqa: F401
 
 
 def quantized_input(q: torch.Tensor, scale: torch.Tensor) -> QuantizedActivation:
@@ -132,7 +135,7 @@ class WideResidualConnection(WideResidualReadout):
 
     def write_read_norm(
         self,
-        streams: torch.Tensor,
+        streams: torch.Tensor | tuple[torch.Tensor, ...],
         update: torch.Tensor,
         extra: torch.Tensor | None,
         reader: WideResidualReadout,
@@ -145,22 +148,40 @@ class WideResidualConnection(WideResidualReadout):
         final: bool = False,
     ):
         quant = consumer is not None and get_input_quant_key(consumer) == kMxfp8Dynamic
-        outputs = torch.ops.vllm.ml5_write_read_norm(
-            streams,
-            update,
-            extra,
+        args = (
             self.write_logit,
             self.retention_logit,
             reader.read_logit,
             norm.weight,
             self.max_forget,
             norm.variance_epsilon,
+        )
+        shortcut_args = (
             shortcut.read_logit if shortcut is not None else None,
             shortcut_norm.weight if shortcut_norm is not None else None,
-            quant,
-            ffn,
-            final,
         )
+        if DEFER_WRITE and ffn:
+            # Leave this write to the next read, which repeats it in FP32.
+            assert isinstance(streams, torch.Tensor) and extra is None
+            out = torch.ops.vllm.ml5_peek_norm(streams, update, *args, quant)
+            streams = (streams, update, self.write_logit, self.retention_logit)
+            return streams, quantized_input(*out) if quant else out[0], None, None
+        if DEFER_WRITE:
+            streams, *prior = streams if isinstance(streams, tuple) else (streams,)
+            outputs = torch.ops.vllm.ml5_prior_write_read_norm(
+                streams,
+                *(prior or (None, None, None)),
+                update,
+                extra,
+                *args,
+                *shortcut_args,
+                quant,
+                final,
+            )
+        else:
+            outputs = torch.ops.vllm.ml5_write_read_norm(
+                streams, update, extra, *args, *shortcut_args, quant, ffn, final
+            )
         activation = quantized_input(*outputs[-2:]) if quant else outputs[1]
         return (
             outputs[0],

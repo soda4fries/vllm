@@ -18,7 +18,15 @@ from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-from vllm.models.mistral.mistral_large5.amd import rdna_decode, verify_device
+from vllm.models.mistral.mistral_large5.amd import gfx950_attn_region as attn_region
+from vllm.models.mistral.mistral_large5.amd import (
+    gfx950_token_mqa,
+    rdna_decode,
+    verify_device,
+)
+from vllm.models.mistral.mistral_large5.amd import (
+    gfx950_tp1_gdp_expert_overlap as gdp_expert_overlap,
+)
 from vllm.models.mistral.mistral_large5.amd.indexer import MistralLarge5Indexer
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
@@ -39,6 +47,7 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -166,7 +175,6 @@ def gfx950_sparse_mqa_bf16_fwd(
         entry = _gfx950_bf16_flydsl_prefill()
         if entry is not None:
             can_use, prefill = entry
-            from vllm.utils.platform_utils import num_compute_units
 
             if can_use(
                 q,
@@ -212,7 +220,6 @@ def gfx950_sparse_mqa_fp8_fwd(
         entry = _gfx950_fp8_flydsl_prefill()
         if entry is not None:
             can_use, prefill = entry
-            from vllm.utils.platform_utils import num_compute_units
 
             if can_use(
                 q,
@@ -334,6 +341,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        from .gfx950_draft_window import enabled, one_graph
+
+        self.supports_draft_decode_metadata_update = one_graph(vllm_config) or enabled(
+            vllm_config, "NC_A7_PIPE"
+        )
         self.max_decode_len = max_decode_query_len(vllm_config)
         if kv_cache_spec.kv_quant_mode.is_octave:
             self._init_reorder_batch_threshold(supports_spec_as_decode=True)
@@ -368,6 +380,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             num_decode_tokens,
         )
 
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        from .gfx950_draft_window import refresh
+
+        refresh(metadata)
+
     def update_block_table(
         self,
         metadata: SparseMQAMetadata,
@@ -379,6 +396,16 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
 
 class _SparseMQAAttentionLayer(AttentionLayer, Protocol):
     topk_indices_buffer: torch.Tensor
+
+
+def _mark_prefix_topk(indexer: MistralLarge5Indexer, buffer: torch.Tensor) -> None:
+    # Stable AITER and its region replacement compact valid positions first.
+    # Reuse layers consume the same buffer. An unknown producer or replacement
+    # tensor goes through the counted Triton path.
+    op = indexer.indexer_op
+    buffer._ml5_prefix_topk = (
+        op is not None and op.stable_topk and op.topk_indices_buffer is buffer
+    )
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
@@ -419,6 +446,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
+        self.kv_cache_written = False  # set by gfx950_attn_region
         self.octave_signs = None
         self.octave_fmt = OCTAVE_FORMATS.get(kv_cache_dtype)
         if self.octave_fmt is not None:
@@ -459,6 +487,14 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and _gfx950_bf16_flydsl_prefill() is not None
         ):
             self.kernel = gfx950_sparse_mqa_bf16_fwd
+        self.token_mqa = (
+            rdna_decode.GFX950
+            and self.octave_fmt is None
+            and self.dcp_world_size == 1
+            # The fused trees match the HIP kernel for FP8 and Triton for BF16.
+            and self.decode_kernel is not triton_sparse_mqa_fp8_fwd
+            and gfx950_token_mqa.enabled(num_heads)
+        )
         vllm_config = get_current_vllm_config()
         if (
             rdna_decode.GFX950
@@ -471,6 +507,22 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and _gfx950_fp8_flydsl_prefill() is not None
         ):
             self.kernel = gfx950_sparse_mqa_fp8_fwd
+        self.mqa_ahead = (
+            envs.VLLM_ROCM_ML5_MQA_AHEAD
+            and rdna_decode.GFX950
+            and not self.is_fp8
+            and self.octave_fmt is None
+            and self.dcp_world_size == 1
+            and 1 <= num_heads <= 16
+            and getattr(vllm_config.model_config.hf_text_config, "index_topk", None)
+            == 2048
+            # Up to eight rows, sparse_mqa_triton then takes 16 splits too.
+            and num_compute_units() >= 16 * 8
+        )
+        if self.mqa_ahead:
+            from .gfx950_mqa_ahead import zero_row
+
+            zero_row()
         if self.is_fp8:
             config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
@@ -501,6 +553,9 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.kv_cache_written:
+            self.kv_cache_written = False
+            return
         if self.octave_fmt is not None:
             assert self.octave_signs is not None
             if self.kv_cache_dtype == "octave_k4v4":
@@ -538,6 +593,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # The indexer has been enqueued; the experts may now use the workspace.
+        gdp_expert_overlap.start(getattr(layer, "paired_moe", None))
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError(
                 "AMD sparse MQA does not fuse output quantization"
@@ -546,7 +603,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             return output.zero_()
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
-        topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
+        topk_buffer = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer
+        topk = topk_buffer[:tokens]
         token_to_req = attn_metadata.token_to_req[:tokens]
         if query.shape[0] < tokens and hasattr(layer, "mtp_prefill_rows"):
             selected = cast(torch.Tensor, layer.mtp_prefill_rows)[: query.shape[0]]
@@ -568,6 +626,24 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             )
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
+        if (
+            self.token_mqa
+            and attn_metadata.num_decode_tokens == tokens
+            and gfx950_token_mqa.supported(
+                query, topk, token_to_req, attn_metadata.block_table, output
+            )
+        ):
+            return gfx950_token_mqa.run(
+                query,
+                rows,
+                topk,
+                token_to_req,
+                attn_metadata.block_table,
+                page_size,
+                block_stride,
+                self.scale,
+                output,
+            )
         args = (
             token_to_req,
             attn_metadata.block_table,
@@ -600,6 +676,26 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                     seq_lens=attn_metadata.seq_lens,
                     query_start_loc=attn_metadata.query_start_loc,
                 )
+            )
+        elif (
+            self.mqa_ahead
+            and attn_metadata.num_decode_tokens == tokens
+            and 0 < tokens <= 8
+            and getattr(topk_buffer, "_ml5_prefix_topk", False)
+        ):
+            from .gfx950_mqa_ahead import sparse_mqa_ahead
+
+            sparse_mqa_ahead(
+                query,
+                rows,
+                block_stride,
+                page_size,
+                topk,
+                attn_metadata.block_table,
+                token_to_req,
+                self.scale,
+                output,
+                prefix_guaranteed=True,
             )
         else:
             indices, counts = triton_convert_req_index_to_global_index(
@@ -704,6 +800,10 @@ class MistralSparseMQAAttention(nn.Module):
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        # Also on FP8 target layers: a BF16 MTP drafter takes over the target's buffer.
+        if envs.VLLM_ROCM_ML5_MQA_AHEAD and self.indexer is not None:
+            _mark_prefix_topk(self.indexer, topk_indices_buffer)
+        self.region_name = attn_region.register(vllm_config, self, prefix)
 
     def forward(
         self,
@@ -711,6 +811,16 @@ class MistralSparseMQAAttention(nn.Module):
         normed_hidden_states: torch.Tensor | None = None,
         query_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            self.region_name is not None
+            and query_rows is None
+            and not self.skip_topk
+            and attn_region.supported(self, hidden_states, normed_hidden_states)
+        ):
+            qkv = attn_region.run(self, hidden_states, normed_hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+            output, _ = self.o_proj(self.attn(q, k, v))
+            return output
         if (
             query_rows is not None
             and hasattr(self.qkv_proj, "weight_scale")

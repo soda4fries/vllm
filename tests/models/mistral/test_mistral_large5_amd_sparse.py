@@ -553,6 +553,358 @@ def test_gfx950_sparse_mqa_split_merge_replay(tokens: int, heads: int):
     assert torch.equal(out, saved)
 
 
+@pytest.mark.parametrize("fp8", [True, False])
+@pytest.mark.parametrize(
+    "rows,width",
+    [(n, 4608) for n in (1, 3, 4, 8, 32)] + [(n, 2560) for n in (1, 3, 4, 8)],
+)
+def test_gfx950_attention_front(rows: int, fp8: bool, width: int):
+    """The bundled launches write the bytes of the separate ones, on replay too."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    shuffle_weight = pytest.importorskip("aiter.ops.shuffle").shuffle_weight
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral_large5.amd import gfx950_attn_region as region
+    from vllm.models.mistral.mistral_large5.amd import gfx950_attn_region_fly as fly
+
+    torch.manual_seed(rows)
+    e8m0 = torch.float8_e8m0fnu
+
+    def randn(*shape):
+        return torch.randn(shape, device="cuda").to(torch.bfloat16)
+
+    def mx8_weight(n):
+        weight = (randn(n, 3072) * 16).to(torch.float8_e4m3fn)
+        scale = torch.randint(110, 121, (n, 96), dtype=torch.uint8, device="cuda")
+        return shuffle_weight(weight.contiguous()), scale.view(e8m0)
+
+    qkv_w, query_w, key_w = mx8_weight(width), mx8_weight(512), randn(132, 3072)
+    query_norm, key_norm = (randn(3072), randn(3072)), (randn(128), randn(128))
+    x = randn(rows, 3072)
+    slots = torch.randperm(8 * 64, device="cuda")[:rows]
+    row = (FP8_ROW_BYTES, torch.uint8) if fp8 else (512, torch.bfloat16)
+    lens = torch.randint(1, 8 * 64, (rows,), dtype=torch.int32, device="cuda")
+    table = torch.randperm(8, device="cuda").to(torch.int32).expand(rows, 8)
+    table = table.contiguous()
+
+    def buffers():
+        index = torch.zeros(8, 64, 132, dtype=torch.uint8, device="cuda")
+        cache = torch.zeros(8, 64, row[0], dtype=row[1], device="cuda")
+        topk = torch.zeros(rows, 2048, dtype=torch.int32, device="cuda")
+        return index, cache, topk, torch.zeros(rows, 8 * 64, device="cuda")
+
+    def mx8(a, scale, weight):
+        return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+            a, weight[0], scale.view(e8m0), weight[1], torch.bfloat16
+        )
+
+    def separate(index, cache, topk, logits):
+        query = region.query_norm(x, *query_norm, True)
+        query = mx8(*mxfp8_e4m3_quantize(query), query_w)
+        key = rocm_unquantized_gemm_impl(x, key_w)
+        _write_indexer_k(region.key_norm(key, *key_norm), index, slots, 0.0)
+        qkv = mx8(*mxfp8_e4m3_quantize(x), qkv_w)
+        (write_fp8_rows if fp8 else write_bf16_rows)(
+            qkv[:, -512:-256], qkv[:, -256:], cache, slots
+        )
+        topk.fill_(-1)
+        q, w = _indexer_q_quant_scale(
+            query.view(rows, 4, 128), key[:, 128:], 16, 0.25, 0.0
+        )
+        workspace = rocm_aiter_mla_sparse._decode_logits_workspace
+        rocm_aiter_mla_sparse._decode_logits_workspace = lambda *_: logits
+        try:
+            rocm_aiter_mla_sparse.rocm_fp8_paged_mqa_logits_triton(
+                q[:, None], index, w, lens, table, logits.shape[1]
+            )
+        finally:
+            rocm_aiter_mla_sparse._decode_logits_workspace = workspace
+        return qkv, query, key
+
+    x_q, x_scale = mxfp8_e4m3_quantize(x)
+
+    def bundled(index, cache, topk, logits):
+        qkv, key, *query = fly.project(
+            x_q, x_scale, x, qkv_w, key_w, query_norm, topk, True
+        )
+        if rows > fly.KEY_ROWS:
+            key = rocm_unquantized_gemm_impl(x, key_w)
+        query = fly.store(
+            query, query_w, key, key_norm, index, slots, qkv, cache, slots, (0.0, 0.0)
+        )
+        region.index_logits(query, key[:, 128:], index, lens, table, logits, 0.25, 0.0)
+        return qkv, query, key
+
+    ours, graph = buffers(), torch.cuda.CUDAGraph()
+    bundled(*ours)
+    with torch.cuda.graph(graph):
+        out = bundled(*ours)
+    for _ in range(3):
+        x.copy_(randn(rows, 3072))
+        for new, old in zip(mxfp8_e4m3_quantize(x), (x_q, x_scale)):
+            old.copy_(new)
+        for buffer in ours:
+            buffer.zero_()
+        graph.replay()
+        expected = buffers()
+        expected = *separate(*expected), *expected
+        for a, b in zip((*out, *ours), expected, strict=True):
+            assert torch.equal(
+                a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+            )
+
+
+@pytest.mark.parametrize("tokens,heads", [(1, 8), (4, 8), (8, 8), (4, 16)])
+def test_gfx950_mqa_ahead(tokens: int, heads: int):
+    """Two launches give the bytes of the remap, split and merge, on replay too."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    from vllm.models.mistral.mistral_large5.amd.gfx950_mqa_ahead import sparse_mqa_ahead
+
+    torch.manual_seed(tokens * heads)
+    page, stride_rows, blocks = 384, 480, 24
+
+    def randn(*shape):
+        return torch.randn(shape, device="cuda").to(torch.bfloat16)
+
+    cache = randn(blocks, stride_rows, 512)[:, :page]
+    rows, stride = flat_kv_row_view(cache, page)
+    table = torch.randperm(blocks, device="cuda").to(torch.int32)[None]
+    request = torch.zeros(tokens, dtype=torch.int32, device="cuda")
+    query = randn(tokens, heads, 256)
+    out, graph = torch.empty_like(query), torch.cuda.CUDAGraph()
+
+    def indices(length: int):
+        """Decode rows of one request: a valid prefix, then padding."""
+        topk = torch.full((tokens, 2048), -1, dtype=torch.int32, device="cuda")
+        for i in range(tokens):
+            n = max(length - i, 1)
+            topk[i, : min(n, 2048)] = torch.randperm(n, device="cuda")[:2048]
+        return topk
+
+    def ahead():
+        sparse_mqa_ahead(query, rows, stride, page, topk, table, request, 1 / 16, out)
+
+    topk = indices(blocks * page)
+    ahead()
+    with torch.cuda.graph(graph):
+        ahead()
+    for length in (blocks * page, 2049, 1300, 130, 33, 5, 1):
+        query.copy_(randn(*query.shape) * (1 + length % 3))
+        topk.copy_(indices(length))
+        graph.replay()
+        remapped, counts = triton_convert_req_index_to_global_index(
+            request,
+            table,
+            topk,
+            BLOCK_SIZE=page,
+            BLOCK_STRIDE_ROWS=stride,
+            NUM_TOPK_TOKENS=2048,
+            return_valid_counts=True,
+        )
+        expected, _, _ = triton_sparse_mqa_fwd(
+            query,
+            rows.unsqueeze(1),
+            remapped.unsqueeze(1),
+            1 / 16,
+            topk_length=counts,
+        )
+        assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8)), length
+
+
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_gfx950_index_topk(rows: int):
+    """The partitioned top-k selects and orders the keys AITER's decode top-k does."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.mistral.mistral_large5.amd.gfx950_index_topk_fly import index_topk
+
+    torch.manual_seed(rows)
+    inf, nan = float("inf"), float("nan")
+    scores = torch.empty((rows, 40960), device="cuda")
+    lens = torch.empty(rows, dtype=torch.int32, device="cuda")
+    ours, theirs = (
+        torch.empty((rows, 2048), dtype=torch.int32, device="cuda") for _ in range(2)
+    )
+    graph = torch.cuda.CUDAGraph()
+    lens.fill_(4096)
+    index_topk(scores.normal_(), lens, ours)
+    with torch.cuda.graph(graph):
+        index_topk(scores, lens, ours)
+    shapes = {
+        "plain": lambda x: x,
+        "ties": lambda x: x.round(),
+        "equal": lambda x: x * 0 + 1,
+        "signed zeros": lambda x: x.sign() * 0.0,
+        "wide": lambda x: x * torch.exp(20 * torch.randn_like(x)),
+        "one outlier": lambda x: x.scatter(1, x.argmax(1, keepdim=True), 1e30),
+        "infinite": lambda x: torch.where(x.abs() > 1.5, x * inf, x),
+        "nan": lambda x: torch.where(x > 2, nan, x),
+    }
+    for name, shape in shapes.items():
+        for length in (3, 2048, 2049, 9000, 12288, 12289, 40960):
+            scores.copy_(shape(torch.randn_like(scores)))
+            lens.copy_((length - torch.arange(rows, device="cuda")).clamp_min(0))
+            graph.replay()
+            rocm_aiter_ops.indexer_top_k_decode(
+                scores, 1, lens, theirs, 2048, stable=True
+            )
+            assert torch.equal(ours, theirs), (name, length)
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+@pytest.mark.parametrize("tokens", [72, 127, 128])
+def test_gfx950_token_mqa_matches_released_decode(tokens: int, fp8: bool):
+    from vllm.models.mistral.mistral_large5.amd import gfx950_token_mqa
+    from vllm.models.mistral.mistral_large5.amd.sparse_mqa_gfx950 import (
+        hip_sparse_mqa_fp8_fwd,
+    )
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    torch.manual_seed(17)
+    gfx950_token_mqa._zero_row()
+    page, stride, topk, width = 1280, 1536, 2048, 528 if fp8 else 512
+    requests = torch.arange(tokens, device="cuda", dtype=torch.int32) // 2
+    table = torch.zeros((tokens, 103), device="cuda", dtype=torch.int32)
+    dtype = torch.uint8 if fp8 else torch.bfloat16
+    rows = torch.zeros((2 * tokens * stride, width), device="cuda", dtype=dtype)
+    q = torch.empty((tokens, 16, 256), device="cuda", dtype=torch.bfloat16)
+    positions = torch.empty((tokens, topk), device="cuda", dtype=torch.int32)
+    released = hip_sparse_mqa_fp8_fwd if fp8 else triton_sparse_mqa_fwd
+    expected, actual = torch.empty_like(q), torch.empty_like(q)
+
+    def fill(low: int, high: int):
+        q.normal_()
+        lens = torch.randint(low, high + 1, (tokens, 1), device="cuda")
+        order = torch.arange(topk, device="cuda", dtype=torch.int32)
+        positions.copy_(torch.where(order < lens, order, -1))
+        table[:, :2] = torch.randperm(2 * tokens, device="cuda").view(tokens, 2)
+        if fp8:
+            rows[:, :512].random_(0, 127)
+            scales = rows[:, 512:].view(torch.float32)
+            scales.copy_(2.0 ** torch.randint(-10, -5, scales.shape, device="cuda"))
+        else:
+            rows.normal_(std=0.4)
+
+    def run_released():
+        indices, counts = triton_convert_req_index_to_global_index(
+            requests,
+            table,
+            positions,
+            BLOCK_SIZE=page,
+            BLOCK_STRIDE_ROWS=stride,
+            NUM_TOPK_TOKENS=topk,
+            return_valid_counts=True,
+        )
+        args = (q, rows.unsqueeze(1), indices.unsqueeze(1), 1 / 16)
+        released(*args, topk_length=counts, out=expected)
+
+    def run_fused():
+        assert gfx950_token_mqa.supported(q, positions, requests, table, actual)
+        gfx950_token_mqa.run(
+            q,
+            rows,
+            positions,
+            requests,
+            table,
+            page,
+            stride,
+            1 / 16,
+            actual,
+        )
+
+    fill(1024, 1536)
+    run_released()
+    run_fused()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_released()
+        run_fused()
+    for bounds in ((1, 40), (1000, 1030), (1024, 1536), (1500, 2048)):
+        fill(*bounds)
+        actual.fill_(7)
+        graph.replay()
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+
+
+@pytest.mark.parametrize("gaps", [(120, 126), (126, 134), (129, 134), (128, 160)])
+def test_gfx950_token_mqa_matches_released_on_subnormal_weights(gaps):
+    """Keys far below the maximum get weights that BF16 holds as subnormals.
+
+    In each group of eight keys two large values cancel, so the accumulator keeps
+    only the small ones and shows every bit that the MFMA alignment drops.
+    """
+    from vllm.models.mistral.mistral_large5.amd import gfx950_token_mqa
+    from vllm.models.mistral.mistral_large5.amd.sparse_mqa_gfx950 import (
+        hip_sparse_mqa_fp8_fwd,
+    )
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    torch.manual_seed(23)
+    gfx950_token_mqa._zero_row()
+    tokens, page, topk = 128, 1280, 2048
+    requests = torch.arange(tokens, device="cuda", dtype=torch.int32) // 2
+    table = torch.arange(tokens, device="cuda", dtype=torch.int32).view(-1, 2)
+    cache = torch.zeros((tokens, page, FP8_ROW_BYTES), device="cuda", dtype=torch.uint8)
+    slots = torch.arange(tokens * page, device="cuda")
+    first = slots[:: 2 * page]
+    sign = torch.randn(256, device="cuda").sign()
+    heads = 1 + torch.arange(16, device="cuda")[:, None] % 4 / 128
+    q = (sign * heads).expand(tokens, 16, 256).to(torch.bfloat16).contiguous()
+    order = torch.arange(topk, device="cuda", dtype=torch.int32)
+    low, high = gaps
+    for _ in range(4):
+        gap = low + (high - low) * torch.rand(len(slots), 1, device="cuda")
+        noise = 1 + 0.3 * torch.randn(len(slots), 256, device="cuda")
+        key = -gap * (16 / 1.4426950408889634 / 256) * sign * noise
+        small = 2.0 ** torch.randint(-17, -5, (len(slots), 1), device="cuda")
+        value = (
+            8 * torch.randn_like(key) * torch.where(slots[:, None] % 8 < 2, 1, small)
+        )
+        key[1::8], value[1::8] = key[::8], -value[::8]
+        key[first], value[first] = 0, 0
+        write_fp8_rows(key.to(torch.bfloat16), value.to(torch.bfloat16), cache, slots)
+        rows = cache.view(-1, FP8_ROW_BYTES)
+        lens = torch.randint(2, topk + 1, (tokens, 1), device="cuda")
+        positions = torch.where(order < lens, order, -1).int()
+        expected, actual = torch.empty_like(q), torch.empty_like(q)
+        indices, counts = triton_convert_req_index_to_global_index(
+            requests,
+            table,
+            positions,
+            BLOCK_SIZE=page,
+            BLOCK_STRIDE_ROWS=page,
+            NUM_TOPK_TOKENS=topk,
+            return_valid_counts=True,
+        )
+        hip_sparse_mqa_fp8_fwd(
+            q,
+            rows.unsqueeze(1),
+            indices.unsqueeze(1),
+            1 / 16,
+            topk_length=counts,
+            out=expected,
+        )
+        args = (q, rows, positions, requests, table, page, page, 1 / 16, actual)
+        gfx950_token_mqa.run(*args)
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+
+
 def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
     q = torch.zeros((1, 8, 256), device="cuda", dtype=torch.bfloat16)
     k = torch.zeros((1, 256), device="cuda", dtype=torch.bfloat16)

@@ -24,6 +24,10 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from vllm import envs
+
+_WIDE_M128 = envs.VLLM_ROCM_ML5_BF16_M128
+_WIDE_ROWS = range(72, 129, 8)
 WAVE_SIZE = 64
 DMA_VEC = 8
 MFMA_K = 32
@@ -1719,6 +1723,12 @@ def try_gdp(x: torch.Tensor, w: torch.Tensor, decay: torch.Tensor):
         exe = compile_sk_lsu4_wide_gemm(n, k, 48, 32, 64, 2, 512, 230, d)
     elif m == 64:  # 20872
         exe = compile_coop_wide_gemm(n, k, 64, 96, 128, 3, 2, 2, "seq", fused_n2=d)
+    elif _WIDE_M128 and m in (72, 80, 88, 96):
+        exe = compile_coop_wide_gemm(n, k, 128, 96, 128, 2, 2, 3, "seq", fused_n2=d)
+    elif _WIDE_M128 and m in (104, 112, 120, 128):
+        exe = compile_coop_wide_gemm(
+            n, k, 128, 96, 128, 2, 2, 3, "staggeru", 96, 128, 15, d
+        )
     else:
         return None
     return _project(exe, x, w, decay)
@@ -1737,9 +1747,11 @@ def try_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
         else:
             return None
         return _project(exe, x, w)[0]
-    if m not in (12, 16, 24, 32, 48, 64):
+    if _WIDE_M128 and m in _WIDE_ROWS and (n, k) == (3072, 768):
+        cfg = (32, 32, 128, 4, 1, "seq")
+    elif m not in (12, 16, 24, 32, 48, 64):
         return None
-    if n == 132 and k == 3072:
+    elif n == 132 and k == 3072:
         # hipBLASLt 18675 rotates by N tile, 19305 by M tile.
         cfg = (16, 16, 128, 2, 4, "lsu4_n" if m <= 16 else "lsu4_m", False)
     elif n == 768 and k == 3072:

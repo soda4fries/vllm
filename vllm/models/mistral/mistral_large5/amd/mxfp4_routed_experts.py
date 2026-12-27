@@ -263,8 +263,18 @@ def fused_mxfp4_experts(
     *,
     output: torch.Tensor | None = None,
     shuffled: bool = False,
+    fragments: bool = False,
+    w2_rows: torch.Tensor | None = None,
+    stream: bool = False,
 ) -> torch.Tensor:
-    """Run one TP shard. Only the caller reduces across TP ranks."""
+    """Run one TP shard. Only the caller reduces across TP ranks.
+
+    `fragments` selects the fragment-order gfx950 prefill experts (opt-in,
+    VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS); results are the same bits. `stream` does
+    the same for the experts that share activations through LDS (opt-in,
+    VLLM_ROCM_ML5_GFX950_EXPERT_STREAM) and wins over `fragments`.
+    `w2_rows` serves W2 of small gfx950 decode batches (VLLM_ROCM_ML5_MI_W2_SKIP).
+    """
     tokens, hidden = x.shape
     num_experts, intermediate, _ = w1.shape
     if not tokens:
@@ -279,7 +289,16 @@ def fused_mxfp4_experts(
         from .mxfp4_routed_experts_flydsl import fused_mxfp4_experts_flydsl
 
         return fused_mxfp4_experts_flydsl(
-            x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
+            x,
+            w1,
+            s1,
+            w2,
+            s2,
+            topk_ids,
+            topk_weights,
+            clamp_scale,
+            output=output,
+            w2_rows=w2_rows,
         )
     if (
         GFX950
@@ -293,7 +312,16 @@ def fused_mxfp4_experts(
         and topk_ids.dtype == torch.int32
         and topk_weights.dtype == torch.float32
     ):
-        from .mxfp4_prefill_flydsl_gfx950 import fused_mxfp4_experts_prefill_flydsl
+        if stream:
+            from .gfx950_experts_stream import (
+                fused_mxfp4_experts_stream as fused_mxfp4_experts_prefill_flydsl,
+            )
+        elif fragments:
+            from .gfx950_experts_fragment import (
+                fused_mxfp4_experts_fragment as fused_mxfp4_experts_prefill_flydsl,
+            )
+        else:
+            from .mxfp4_prefill_flydsl_gfx950 import fused_mxfp4_experts_prefill_flydsl
 
         return fused_mxfp4_experts_prefill_flydsl(
             x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
@@ -473,6 +501,15 @@ class MistralMxfp4TritonExperts(TritonExperts):
 class MistralMxfp4FlydslExperts(MistralMxfp4TritonExperts):
     run_experts = staticmethod(partial(fused_mxfp4_experts, shuffled=True))
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.run_experts = partial(
+            fused_mxfp4_experts,
+            shuffled=True,
+            fragments=envs.VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS,
+            stream=envs.VLLM_ROCM_ML5_GFX950_EXPERT_STREAM,
+        )
+
 
 class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
     run_experts = staticmethod(rdna_mxfp4_experts)
@@ -497,6 +534,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         super().__init__(moe)
         self.packed = packed
         self.decode_w2: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.w2_rows: torch.Tensor | None = None
         self.experts_cls = MistralMxfp4TritonExperts
         if is_rdna():
             self.experts_cls = MistralMxfp4RdnaExperts
@@ -629,6 +667,16 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             except ImportError:
                 pass
             else:
+                if envs.VLLM_ROCM_ML5_MI_W2_SKIP and i == 4096:
+                    from .gfx950_w2_skip import w2_to_rows
+
+                    rows = w2_to_rows(layer.w2_weight)
+                    if self.w2_rows is None:
+                        self.w2_rows = rows
+                    else:
+                        # Captured graphs keep the address on layerwise reload.
+                        self.w2_rows.copy_(rows)
+                    init_logger(__name__).info_once("Using gfx950 W2 row skip")
                 names = (
                     "w13_weight",
                     "w13_weight_scale",
@@ -693,6 +741,8 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 )
             elif run_k_major is not None:
                 experts.run_experts = run_k_major
+            elif self.w2_rows is not None:
+                experts.run_experts = partial(experts.run_experts, w2_rows=self.w2_rows)
             self.moe_kernel = mk.FusedMoEKernel(
                 MoEPrepareAndFinalizeNoDPEPModular(),
                 experts,

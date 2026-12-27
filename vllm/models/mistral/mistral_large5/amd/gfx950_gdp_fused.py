@@ -14,6 +14,11 @@ from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
+from vllm import envs
+from vllm.models.mistral.mistral_large5.amd import (
+    gfx950_tp1_prefill_fork as tp1_fork,
+)
+
 try:
     from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 except ImportError:
@@ -63,14 +68,36 @@ _OFF_G = 50176
 _PACKET_BYTES = 50432
 _PACKET_I32 = _PACKET_BYTES // 4
 _Q_ROWS = 24
+# Fragment packets keep the field offsets but store W, KT, U, Q and AO in MFMA
+# fragment order, so each scan load reads consecutive bytes. G becomes the
+# finished decays: [64, 2] f32 (row to chunk end, whole chunk) and [24] f32
+# (read rows).
+_FRAGMENT_PACKET_BYTES = 50944
+# L2 misses per CU limit the scan. Helper workgroups on idle CUs of the same XCD
+# read the packets into the shared L2, at most _LEAD chunks ahead of the progress
+# that the scan publishes in the workspace header.
+_HELPERS = 4  # workgroups per head
+_LEAD = 12
+_HEADER_BYTES = 65536  # one 128-byte slot per sequence head
+_HEADER_SLOTS = _HEADER_BYTES // 128
 
 _DEFAULT_STREAM = fx.Stream(None)
 _WS_CACHE: dict[int, torch.Tensor] = {}
 
 
-def _get_workspace(device: torch.device, total_chunks: int, heads: int) -> torch.Tensor:
+def _packet_bytes(fragment: bool) -> int:
+    return _FRAGMENT_PACKET_BYTES if fragment else _PACKET_BYTES
+
+
+def _get_workspace(
+    device: torch.device,
+    total_chunks: int,
+    heads: int,
+    packet_i32: int = _PACKET_I32,
+    header_i32: int = 0,
+) -> torch.Tensor:
     """Return a cached workspace for the chunk packets."""
-    needed = total_chunks * heads * _PACKET_I32
+    needed = total_chunks * heads * packet_i32 + header_i32
     dev_idx = device.index if device.type == "cuda" else -1
     buf = _WS_CACHE.get(dev_idx)
     if buf is None or buf.numel() < needed or buf.device != device:
@@ -148,6 +175,45 @@ def _silu_triton(acc):
     """Match the convolution kernel’s SiLU rounding."""
     e = _exp2_mul_triton_add(acc, _NEG_LOG2E)
     return fx.Float32(acc) / (fx.Float32(1.0) + e)
+
+
+def _f32_intr2(name: str, x, y):
+    return fx.Float32(
+        llvm.call_intrinsic(
+            fx.Float32.ir_type,
+            name,
+            [fx.Float32(x).ir_value(), fx.Float32(y).ir_value()],
+            [],
+            [],
+        )
+    )
+
+
+def _silu8(acc):
+    """`_silu_triton` for eight values with a packable division.
+
+    This is LLVM's fdiv expansion without div_scale and div_fixup. Both are the
+    identity while the operands and the quotient are normal and far from
+    overflow: 1 <= 1 + e < 2**126 and 2**-100 <= |acc| < 87. The exp2 needs no
+    denormal path because 1 + e is exactly 1 there.
+    """
+    one = fx.Float32(1.0)
+    den = []
+    for a in acc:
+        e = _f32_intr("llvm.amdgcn.exp2.f32", fx.Float32(a) * fx.Float32(_NEG_LOG2E))
+        den.append(one + e)
+    nden = [fx.Float32(0.0) - d for d in den]
+    rcp = [_f32_intr("llvm.amdgcn.rcp.f32", d) for d in den]
+    rcp = [_fma(_fma(n, r, one), r, r) for n, r in zip(nden, rcp)]
+    q = [fx.Float32(a) * r for a, r in zip(acc, rcp)]
+    q = [_fma(_fma(n, x, a), r, x) for n, x, a, r in zip(nden, q, acc, rcp)]
+    quo = [_fma(_fma(n, x, a), r, x) for n, x, a, r in zip(nden, q, acc, rcp)]
+    mag = [_f32_intr("llvm.fabs.f32", a) for a in acc]
+
+    lo = functools.reduce(functools.partial(_f32_intr2, "llvm.minnum.f32"), mag)
+    hi = functools.reduce(functools.partial(_f32_intr2, "llvm.maxnum.f32"), mag)
+    inside = (lo >= fx.Float32(2.0**-100)) & (hi < fx.Float32(87.0))
+    return inside, quo, den
 
 
 def _rsq_f32(x):
@@ -231,6 +297,22 @@ def _cumsum64_exact(val_f32, lane):
         prev = _bpermute_f32(src_lane, v)
         v = ge.select(v + prev, v)
     return v
+
+
+def _keep(val_i32):
+    """Keep a loaded value live to this point without using it."""
+    llvm.inline_asm(
+        None, [fx.Int32(val_i32).ir_value()], "; $0", "v", has_side_effects=True
+    )
+
+
+def _pin(val_i32):
+    """Stop the compiler from using a loaded value before this point."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32, [fx.Int32(val_i32).ir_value()], "", "=v,0", has_side_effects=True
+        )
+    )
 
 
 def _mfma_16x16x32_bf16(src_a_v8bf16, src_b_v8bf16, acc_v4f32):
@@ -341,7 +423,8 @@ def _store_lds_i32(lds_i32_ptr, i32_off, val_i32):
 #           + QKT + solve_tril + WY
 # ---------------------------------------------------------------------------
 @functools.lru_cache(maxsize=16)
-def _build_stage_a(H: int):
+def _build_stage_a(H: int, fragment: bool = False, helpers: bool = False):
+    packet_bytes = _packet_bytes(fragment)
     Q_DIM = H * _K
     K_DIM = H * _U * _K
     # LDS layout v6: 54,336 B (53.06 KiB) -> 3 WGs/CU in 160 KiB MI355X LDS (+50%
@@ -368,6 +451,10 @@ def _build_stage_a(H: int):
     _WORK_F32 = (
         64 * STR_A + 16 * STR_T + (64 * STR_V) // 2
     )  # 4224 + 272 + 2304 = 6800 f32 = 27,200 B
+    # LDS is allocated in 2 KiB granules. Without lds_tmp1 the total is 26
+    # granules (53,248 B) and three workgroups fit a CU instead of two.
+    TMP_F32 = 0 if fragment else 16 * STR_T
+    _WORK_F32 -= 16 * STR_T - TMP_F32
 
     @fx.struct
     class StageASmem:
@@ -377,7 +464,8 @@ def _build_stage_a(H: int):
         lds_work: fx.Array[fx.Float32, _WORK_F32, 16]
 
     @flyc.kernel(
-        name=f"gdp_prep_fused_gfx950_h{H}",
+        name=f"gdp_prep_fused_gfx950_h{H}{'_fragment' if fragment else ''}"
+        f"{'_helpers' if helpers else ''}",
         known_block_size=[256, 1, 1],
     )
     def stage_a_kernel(
@@ -415,9 +503,9 @@ def _build_stage_a(H: int):
         p_QAi_i32 = fx.recast_iter(fx.Int32, p_QAi_bf16)
         p_gb_f32 = lds.lds_gb.ptr
         p_A_f32 = lds.lds_work.ptr
-        p_tmp_f32 = p_A_f32 + fx.Int64(64 * STR_A)
+        p_tmp_f32 = None if fragment else p_A_f32 + fx.Int64(64 * STR_A)
         p_VT_bf16 = fx.recast_iter(
-            fx.BFloat16, p_A_f32 + fx.Int64(64 * STR_A + 16 * STR_T)
+            fx.BFloat16, p_A_f32 + fx.Int64(64 * STR_A + TMP_F32)
         )
         p_VT_u16 = fx.recast_iter(fx.Uint16, p_VT_bf16)
         p_raw_i32 = fx.recast_iter(fx.Int32, p_A_f32)
@@ -464,7 +552,19 @@ def _build_stage_a(H: int):
 
         # Workspace base pointer for this (i_tg, i_h) chunk packet
         pkt_idx = fx.Int64(i_tg) * fx.Int64(H) + fx.Int64(i_h)
-        ws_byte_base = _gptr_i64(ws_ptr) + pkt_idx * fx.Int64(_PACKET_BYTES)
+        ws_byte_base = _gptr_i64(ws_ptr) + pkt_idx * fx.Int64(packet_bytes)
+        if const_expr(helpers):
+            i_sh = i_n * fx.Int32(H) + i_h
+            if (
+                (i_t == fx.Int32(0))
+                & (tid < fx.Int32(4))
+                & (i_sh < fx.Int32(_HEADER_SLOTS))
+            ):
+                fx.ptr_store(
+                    fx.Int32(0).ir_value(),
+                    _gptr(ws_ptr, fx.Int32) + fx.Int64(i_sh * fx.Int32(32) + tid),
+                )
+            ws_byte_base = ws_byte_base + fx.Int64(_HEADER_BYTES)
         ws_w_i32 = fx.inttoptr(
             fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
             ws_byte_base + fx.Int64(_OFF_W),
@@ -675,11 +775,28 @@ def _build_stage_a(H: int):
                     acc[c0_i] = acc[c0_i] + _bf16_lo_f32(pk)
                     acc[c1_i] = acc[c1_i] + _bf16_hi_f32(pk)
             xb = []
+            if const_expr(fragment):
+                inside, quo, den = _silu8(acc)
+                s0, s1, s2, s3, s4, s5, s6, s7 = quo
+                if inside == fx.Boolean(False):
+                    s0 = fx.Float32(acc[0]) / den[0]
+                    s1 = fx.Float32(acc[1]) / den[1]
+                    s2 = fx.Float32(acc[2]) / den[2]
+                    s3 = fx.Float32(acc[3]) / den[3]
+                    s4 = fx.Float32(acc[4]) / den[4]
+                    s5 = fx.Float32(acc[5]) / den[5]
+                    s6 = fx.Float32(acc[6]) / den[6]
+                    s7 = fx.Float32(acc[7]) / den[7]
+                act = [s0, s1, s2, s3, s4, s5, s6, s7]
             for pi in range_constexpr(4):
                 c0_i = pi * 2
                 c1_i = pi * 2 + 1
                 pk_s = _cvt_pk_bf16_i32(
-                    _silu_triton(acc[c0_i]), _silu_triton(acc[c1_i])
+                    *(
+                        (act[c0_i], act[c1_i])
+                        if const_expr(fragment)
+                        else (_silu_triton(acc[c0_i]), _silu_triton(acc[c1_i]))
+                    )
                 )
                 xb.append(_bf16_lo_f32(pk_s))
                 xb.append(_bf16_hi_f32(pk_s))
@@ -829,11 +946,28 @@ def _build_stage_a(H: int):
                         acc[c0_i] = acc[c0_i] + _bf16_lo_f32(pk)
                         acc[c1_i] = acc[c1_i] + _bf16_hi_f32(pk)
                 if in_chunk:
+                    if const_expr(fragment):
+                        inside, quo, den = _silu8(acc)
+                        s0, s1, s2, s3, s4, s5, s6, s7 = quo
+                        if inside == fx.Boolean(False):
+                            s0 = fx.Float32(acc[0]) / den[0]
+                            s1 = fx.Float32(acc[1]) / den[1]
+                            s2 = fx.Float32(acc[2]) / den[2]
+                            s3 = fx.Float32(acc[3]) / den[3]
+                            s4 = fx.Float32(acc[4]) / den[4]
+                            s5 = fx.Float32(acc[5]) / den[5]
+                            s6 = fx.Float32(acc[6]) / den[6]
+                            s7 = fx.Float32(acc[7]) / den[7]
+                        act = [s0, s1, s2, s3, s4, s5, s6, s7]
                     for pi in range_constexpr(4):
                         c0_i = pi * 2
                         c1_i = pi * 2 + 1
                         pk_v = _cvt_pk_bf16_i32(
-                            _silu_triton(acc[c0_i]), _silu_triton(acc[c1_i])
+                            *(
+                                (act[c0_i], act[c1_i])
+                                if const_expr(fragment)
+                                else (_silu_triton(acc[c0_i]), _silu_triton(acc[c1_i]))
+                            )
                         )
                         u0 = valid.select(pk_v & fx.Int32(0xFFFF), fx.Int32(0))
                         u1 = valid.select(
@@ -871,7 +1005,31 @@ def _build_stage_a(H: int):
             g_cs = _cumsum64_exact(g_raw, lane)
             g_cs_out = m_s.select(g_cs, fx.Float32(0.0))
             _store_lds_f32(p_gb_f32, lane, g_cs_out)
-            fx.ptr_store(g_cs_out.ir_value(), ws_g_f32 + fx.Int64(lane))
+            if const_expr(fragment):
+                g_last = _bpermute_f32(n_rows_clamped - fx.Int32(1), g_cs_out)
+                dec = m_s.select(
+                    _exp2_mul_triton_fma(g_last - g_cs_out, _LOG2E), fx.Float32(0.0)
+                )
+                fx.ptr_store(
+                    fx.Vector.from_elements(
+                        [dec, _exp2_mul_triton_fma(g_last, _LOG2E)], fx.Float32
+                    ).ir_value(),
+                    ws_g_f32 + fx.Int64(lane * fx.Int32(2)),
+                )
+                p_r = p0_q + lane * fx.Int32(3)
+                m_r = (
+                    (lane < fx.Int32(22))
+                    & (p_r < fx.Int32(64))
+                    & (p_r < n_rows_clamped)
+                )
+                g_r = _bpermute_f32(m_r.select(p_r, fx.Int32(0)), g_cs_out)
+                e_r = _exp2_mul_triton_add(g_r, _LOG2E)
+                if lane < fx.Int32(_Q_ROWS):
+                    fx.ptr_store(
+                        e_r.ir_value(), ws_g_f32 + fx.Int64(fx.Int32(128) + lane)
+                    )
+            else:
+                fx.ptr_store(g_cs_out.ir_value(), ws_g_f32 + fx.Int64(lane))
 
             b_idx = (fx.Int64(g_tok) * fx.Int64(H) + fx.Int64(i_h)) * fx.Int64(
                 3
@@ -897,6 +1055,9 @@ def _build_stage_a(H: int):
             if const_expr(qi == 0):
                 qr = c_idx >> fx.Int32(4)
                 qk = (c_idx & fx.Int32(15)) << fx.Int32(3)
+                if const_expr(fragment):
+                    qr = c_idx % fx.Int32(_Q_ROWS)
+                    qk = (c_idx // fx.Int32(_Q_ROWS)) << fx.Int32(3)
                 qv = fx.ptr_load(
                     p_QAi_bf16 + fx.Int64(qr * fx.Int32(STR_K) + qk),
                     result_type=T.vec(4, T.i32),
@@ -908,6 +1069,9 @@ def _build_stage_a(H: int):
                 if c_idx < fx.Int32(_Q_ROWS * 16):
                     qr = c_idx >> fx.Int32(4)
                     qk = (c_idx & fx.Int32(15)) << fx.Int32(3)
+                    if const_expr(fragment):
+                        qr = c_idx % fx.Int32(_Q_ROWS)
+                        qk = (c_idx // fx.Int32(_Q_ROWS)) << fx.Int32(3)
                     qv = fx.ptr_load(
                         p_QAi_bf16 + fx.Int64(qr * fx.Int32(STR_K) + qk),
                         result_type=T.vec(4, T.i32),
@@ -922,6 +1086,9 @@ def _build_stage_a(H: int):
             c_idx = tid + fx.Int32(ki * 256)
             kr = c_idx >> fx.Int32(3)  # 0..127 (K index)
             kt0 = (c_idx & fx.Int32(7)) << fx.Int32(3)  # 0, 8, ..., 56 (T index)
+            if const_expr(fragment):
+                kr = (c_idx >> fx.Int32(7)) * fx.Int32(16) + (c_idx & fx.Int32(15))
+                kt0 = ((c_idx >> fx.Int32(4)) & fx.Int32(7)) << fx.Int32(3)
             words = []
             for p_i in range_constexpr(4):
                 e0 = _zext_i32(
@@ -1030,6 +1197,12 @@ def _build_stage_a(H: int):
                         ao_off = fx.Int64(
                             ln32 * fx.Int32(32) + (c_start >> fx.Int32(1))
                         )
+                        if const_expr(fragment):
+                            ao_off = fx.Int64(
+                                (c_start >> fx.Int32(3)) * fx.Int32(_Q_ROWS * 4)
+                                + ln32 * fx.Int32(4)
+                                + ((c_start & fx.Int32(7)) >> fx.Int32(1))
+                            )
                         fx.ptr_store(pk01.ir_value(), ws_ao_i32 + ao_off)
                         fx.ptr_store(pk23.ir_value(), ws_ao_i32 + ao_off + fx.Int64(1))
 
@@ -1109,6 +1282,17 @@ def _build_stage_a(H: int):
         ln16 = lane & fx.Int32(15)
         lg16 = lane >> fx.Int32(4)  # 0..3
 
+        p_K_f32 = fx.recast_iter(fx.Float32, p_K_bf16)
+
+        def _tmp_ptr(row, col):
+            """Scratch [16, 16] f32 in the pad columns of lds_K."""
+            return (
+                p_K_f32,
+                (row * fx.Int32(4) + (col >> fx.Int32(2))) * fx.Int32(STR_K // 2)
+                + fx.Int32(_K // 2)
+                + (col & fx.Int32(3)),
+            )
+
         def _mm16(pX, xr0, xc0, strX, pY, yr0, yc0, strY, acc_in=None):
             acc = (
                 fx.Vector.filled(4, 0.0, fx.Float32).ir_value()
@@ -1120,13 +1304,25 @@ def _build_stage_a(H: int):
                 xb = _load_lds_f32(
                     pX, (fx.Int32(xr0) + ln16) * fx.Int32(strX) + fx.Int32(xc0) + k_i
                 )
-                ya = _load_lds_f32(
-                    pY, (fx.Int32(yr0) + k_i) * fx.Int32(strY) + fx.Int32(yc0) + ln16
-                )
+                if const_expr(pY is None):
+                    ya = _load_lds_f32(*_tmp_ptr(k_i, ln16))
+                else:
+                    ya = _load_lds_f32(
+                        pY,
+                        (fx.Int32(yr0) + k_i) * fx.Int32(strY) + fx.Int32(yc0) + ln16,
+                    )
                 acc = _mfma_16x16x4_f32(ya, xb, acc)
             return fx.Vector(acc)
 
         def _load_blk16(pBuf, br, bc, strB):
+            if const_expr(pBuf is None):
+                return fx.Vector.from_elements(
+                    [
+                        _load_lds_f32(*_tmp_ptr(ln16, lg16 * fx.Int32(4) + fx.Int32(i)))
+                        for i in range_constexpr(4)
+                    ],
+                    fx.Float32,
+                )
             row_off = (
                 (fx.Int32(br) + ln16) * fx.Int32(strB)
                 + fx.Int32(bc)
@@ -1141,6 +1337,11 @@ def _build_stage_a(H: int):
             )
 
         def _store_blk16(vec4, pBuf, br, bc, strB):
+            if const_expr(pBuf is None):
+                for i in range_constexpr(4):
+                    ptr, off = _tmp_ptr(ln16, lg16 * fx.Int32(4) + fx.Int32(i))
+                    _store_lds_f32(ptr, off, vec4[i])
+                return
             row_off = (
                 (fx.Int32(br) + ln16) * fx.Int32(strB)
                 + fx.Int32(bc)
@@ -1307,6 +1508,13 @@ def _build_stage_a(H: int):
             u_i32_off = fx.Int64(
                 iv_idx * fx.Int32(512) + t_row * fx.Int32(8) + (v_loc >> fx.Int32(1))
             )
+            if const_expr(fragment):
+                u_i32_off = fx.Int64(
+                    iv_idx * fx.Int32(512)
+                    + (t_row >> fx.Int32(4)) * fx.Int32(128)
+                    + (v_loc >> fx.Int32(2)) * fx.Int32(32)
+                    + (t_row & fx.Int32(15)) * fx.Int32(2)
+                )
             fx.ptr_store(_cvt_pk_bf16_i32(v0, v1).ir_value(), ws_u_i32 + u_i32_off)
             fx.ptr_store(
                 _cvt_pk_bf16_i32(v2, v3).ir_value(), ws_u_i32 + u_i32_off + fx.Int64(1)
@@ -1353,6 +1561,13 @@ def _build_stage_a(H: int):
                 w2 = m_tr.select(fx.Float32(acc_wv[g_i * 4 + 2]), fx.Float32(0.0))
                 w3 = m_tr.select(fx.Float32(acc_wv[g_i * 4 + 3]), fx.Float32(0.0))
                 w_i32_off = fx.Int64(t_row * fx.Int32(64) + (k_col >> fx.Int32(1)))
+                if const_expr(fragment):
+                    w_i32_off = fx.Int64(
+                        (t_row >> fx.Int32(4)) * fx.Int32(1024)
+                        + (k_col >> fx.Int32(3)) * fx.Int32(64)
+                        + (t_row & fx.Int32(15)) * fx.Int32(4)
+                        + ((k_col & fx.Int32(7)) >> fx.Int32(1))
+                    )
                 fx.ptr_store(_cvt_pk_bf16_i32(w0, w1).ir_value(), ws_w_i32 + w_i32_off)
                 fx.ptr_store(
                     _cvt_pk_bf16_i32(w2, w3).ir_value(),
@@ -1411,7 +1626,8 @@ def _build_stage_a(H: int):
 #           with double-buffered W / K^T register prefetch!
 # ---------------------------------------------------------------------------
 @functools.lru_cache(maxsize=16)
-def _build_stage_b(H: int):
+def _build_stage_b(H: int, fragment: bool = False, helpers: bool = False):
+    packet_bytes = _packet_bytes(fragment)
     Q_DIM = H * _K
     K_DIM = H * _U * _K
     STR_H = 136
@@ -1427,7 +1643,8 @@ def _build_stage_b(H: int):
         lds_g: fx.Array[fx.Float32, 2 * 64, 16]
 
     @flyc.kernel(
-        name=f"gdp_scan_o_gfx950_h{H}",
+        name=f"gdp_scan_o_gfx950_h{H}{'_fragment' if fragment else ''}"
+        f"{'_helpers' if helpers else ''}",
         known_block_size=[384, 1, 1],
     )
     def stage_b_kernel(
@@ -1449,11 +1666,97 @@ def _build_stage_b(H: int):
         s_ssm_slot: fx.Int32,
         scale: fx.Float32,
     ):
+        def _poll(ptr_i32, lane):
+            """Lane 0 reads the L2 copy of a counter; every lane gets the value."""
+            v = fx.Int32(0)
+            if lane == fx.Int32(0):
+                v = fx.Int32(
+                    llvm.atomicrmw(
+                        llvm.AtomicBinOp._or,
+                        llvm.inttoptr(
+                            ir.Type.parse("!llvm.ptr<1>"),
+                            fx.Int64(ptrtoint(ptr_i32)).ir_value(),
+                        ),
+                        fx.Int32(0).ir_value(),
+                        llvm.AtomicOrdering.monotonic,
+                        syncscope="agent",
+                    )
+                )
+            return fx.Int32(
+                llvm.call_intrinsic(
+                    T.i32, "llvm.amdgcn.readfirstlane", [fx.Int32(v).ir_value()], [], []
+                )
+            )
+
+        def _helper(ws_ptr, cu_steps_ptr, part, h_p):
+            """Read one dword per packet line up to _LEAD chunks ahead of the scan."""
+            lines = packet_bytes // 128
+            share = (lines + _HELPERS - 1) // _HELPERS
+            tid = fx.Int32(fx.thread_idx.x)
+            wave0 = tid & fx.Int32(-64)
+            lane = tid & fx.Int32(63)
+            if wave0 < fx.Int32(share):
+                ln = part * fx.Int32(share) + tid
+                ln = (ln < fx.Int32(lines)).select(ln, fx.Int32(lines - 1))
+                cu = _gptr(cu_steps_ptr, fx.Int32)
+                steps = fx.Int32(
+                    fx.ptr_load(cu + fx.Int64(1), result_type=T.i32)
+                ) - fx.Int32(fx.ptr_load(cu, result_type=T.i32))
+                nt = (steps + fx.Int32(63)) >> fx.Int32(6)
+                slot = _gptr(ws_ptr, fx.Int32) + fx.Int64(h_p * fx.Int32(32))
+                root = (
+                    _gptr_i64(ws_ptr)
+                    + fx.Int64(_HEADER_BYTES)
+                    + fx.Int64(h_p) * fx.Int64(packet_bytes)
+                    + fx.Int64(ln * fx.Int32(128))
+                )
+
+                def _line(c):
+                    return fx.Int32(
+                        fx.ptr_load(
+                            fx.inttoptr(
+                                fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+                                root + fx.Int64(c) * fx.Int64(H * packet_bytes),
+                            ),
+                            result_type=T.i32,
+                        )
+                    )
+
+                r0, r1, r2, r3 = (fx.Int32(0),) * 4
+                done = fx.Int32(0)
+                tries = fx.Int32(0)
+                for i in range((nt - fx.Int32(2)) >> fx.Int32(2)):
+                    c = i * fx.Int32(4) + fx.Int32(2)
+                    # Bounded: the scan never depends on this workgroup.
+                    while (c + fx.Int32(3) > done + fx.Int32(_LEAD)) & (
+                        tries < fx.Int32(1 << 15)
+                    ):
+                        done = _poll(slot, lane)
+                        tries = tries + fx.Int32(1)
+                    if c > done:
+                        _keep(r0)
+                        r0 = _line(c)
+                        _keep(r1)
+                        r1 = _line(c + fx.Int32(1))
+                        _keep(r2)
+                        r2 = _line(c + fx.Int32(2))
+                        _keep(r3)
+                        r3 = _line(c + fx.Int32(3))
+                _keep(r0)
+                _keep(r1)
+                _keep(r2)
+                _keep(r3)
+
         bid = fx.Int32(fx.block_idx.x)
         xcd = bid & fx.Int32(7)
         q_blk = bid >> fx.Int32(3)
         i_v = q_blk & fx.Int32(3)  # 0..3
         i_nh = (q_blk >> fx.Int32(2)) * fx.Int32(8) + xcd
+        if const_expr(helpers):
+            j = q_blk - ((num_seq_heads + fx.Int32(7)) >> fx.Int32(3)) * fx.Int32(_NV)
+            h_p = (j // fx.Int32(_HELPERS)) * fx.Int32(8) + xcd
+            if (j >= fx.Int32(0)) & (h_p < fx.Int32(H)):
+                _helper(ws_ptr, cu_steps_ptr, j % fx.Int32(_HELPERS), h_p)
         if i_nh < num_seq_heads:
             i_n = i_nh // fx.Int32(H)
             i_h = i_nh - i_n * fx.Int32(H)
@@ -1510,10 +1813,12 @@ def _build_stage_b(H: int):
                     + fx.Int64(i_v * fx.Int32(_BV)) * fx.Int64(_K)
                 )
                 ws_root_i64 = _gptr_i64(ws_ptr)
+                if const_expr(helpers):
+                    ws_root_i64 = ws_root_i64 + fx.Int64(_HEADER_BYTES)
                 ws_seq_base = ws_root_i64 + (
                     fx.Int64(boh) * fx.Int64(H) + fx.Int64(i_h)
-                ) * fx.Int64(_PACKET_BYTES)
-                ws_chunk_stride = fx.Int64(H * _PACKET_BYTES)
+                ) * fx.Int64(packet_bytes)
+                ws_chunk_stride = fx.Int64(H * packet_bytes)
 
                 # Persistent FP32 state S (8 VGPRs/lane in waves 0..3)
                 h0_0 = fx.Float32(0.0)
@@ -1539,6 +1844,7 @@ def _build_stage_b(H: int):
                 kt1_00, kt1_01, kt1_10, kt1_11 = z8_bf, z8_bf, z8_bf, z8_bf
                 g_reg0 = fx.Float32(0.0)
                 g_reg1 = fx.Float32(0.0)
+                de0, dc0, de1, dc1, eq = (fx.Float32(0.0),) * 5
 
                 qf0, qf1, qf2, qf3 = z8_bf, z8_bf, z8_bf, z8_bf
                 qf4, qf5, qf6, qf7 = z8_bf, z8_bf, z8_bf, z8_bf
@@ -1550,7 +1856,41 @@ def _build_stage_b(H: int):
                 c1_idx = (NT > fx.Int32(1)).select(fx.Int32(1), fx.Int32(0))  # noqa: SIM300
                 c1_byte = ws_seq_base + fx.Int64(c1_idx) * ws_chunk_stride
 
+                def _frag_loads(base_byte, off, byte_off, step, n):
+                    # Lane order equals address order inside every load.
+                    p = fx.inttoptr(
+                        fx.PointerType.get(T.bf16, fx.AddressSpace.Global, 16),
+                        base_byte + fx.Int64(off) + fx.Int64(byte_off),
+                    )
+                    return tuple(
+                        fx.as_ir_value(
+                            fx.ptr_load(
+                                p + fx.Int64(i * step // 2),
+                                result_type=T.vec(8, T.bf16),
+                            )
+                        )
+                        for i in range_constexpr(n)
+                    )
+
                 def _load_w_u(base_byte):
+                    if const_expr(fragment):
+                        w0, w1, w2, w3 = _frag_loads(
+                            base_byte,
+                            _OFF_W,
+                            wid * fx.Int32(4096) + lane * fx.Int32(16),
+                            1024,
+                            4,
+                        )
+                        u_p = fx.inttoptr(
+                            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 8),
+                            base_byte + fx.Int64(_OFF_U),
+                        ) + fx.Int64(
+                            i_v * fx.Int32(512)
+                            + wid * fx.Int32(128)
+                            + lane * fx.Int32(2)
+                        )
+                        u = fx.Vector(fx.ptr_load(u_p, result_type=T.vec(2, T.i32)))
+                        return w0, w1, w2, w3, fx.Int32(u[0]), fx.Int32(u[1])
                     w_p = fx.inttoptr(
                         fx.PointerType.get(T.bf16, fx.AddressSpace.Global, 16),
                         base_byte + fx.Int64(_OFF_W),
@@ -1606,6 +1946,14 @@ def _build_stage_b(H: int):
                     return w0, w1, w2, w3, u01, u23
 
                 def _load_kt(base_byte):
+                    if const_expr(fragment):
+                        return _frag_loads(
+                            base_byte,
+                            _OFF_KT,
+                            wid * fx.Int32(4096) + lane * fx.Int32(16),
+                            1024,
+                            4,
+                        )
                     kt_p = fx.inttoptr(
                         fx.PointerType.get(T.bf16, fx.AddressSpace.Global, 16),
                         base_byte + fx.Int64(_OFF_KT),
@@ -1645,6 +1993,14 @@ def _build_stage_b(H: int):
                     return k00, k01, k10, k11
 
                 def _load_q8(base_byte):
+                    if const_expr(fragment):
+                        return _frag_loads(
+                            base_byte,
+                            _OFF_Q,
+                            (lg32 * fx.Int32(_Q_ROWS) + q_r_safe) * fx.Int32(16),
+                            _Q_ROWS * 32,
+                            8,
+                        )
                     qp = fx.inttoptr(
                         fx.PointerType.get(T.bf16, fx.AddressSpace.Global, 16),
                         base_byte + fx.Int64(_OFF_Q),
@@ -1701,7 +2057,24 @@ def _build_stage_b(H: int):
                         ),
                     )
 
+                def _load_q4(base_byte, half):
+                    return _frag_loads(
+                        base_byte,
+                        _OFF_Q + half * 4 * _Q_ROWS * 32,
+                        (lg32 * fx.Int32(_Q_ROWS) + q_r_safe) * fx.Int32(16),
+                        _Q_ROWS * 32,
+                        4,
+                    )
+
                 def _load_ao4(base_byte):
+                    if const_expr(fragment):
+                        return _frag_loads(
+                            base_byte,
+                            _OFF_AO,
+                            (lg32 * fx.Int32(_Q_ROWS) + q_r_safe) * fx.Int32(16),
+                            _Q_ROWS * 32,
+                            4,
+                        )
                     ap = fx.inttoptr(
                         fx.PointerType.get(T.bf16, fx.AddressSpace.Global, 16),
                         base_byte + fx.Int64(_OFF_AO),
@@ -1734,6 +2107,26 @@ def _build_stage_b(H: int):
                         ),
                     )
 
+                def _load_decay(base_byte, field: int):
+                    """0: this row's decay to the chunk end, 1: the chunk decay."""
+                    gp = fx.inttoptr(
+                        fx.PointerType.get(T.f32, fx.AddressSpace.Global, 4),
+                        base_byte + fx.Int64(_OFF_G + 4 * field),
+                    )
+                    row = wid * fx.Int32(16) + ln16
+                    return fx.Float32(
+                        fx.ptr_load(gp + fx.Int64(row * fx.Int32(2)), result_type=T.f32)
+                    )
+
+                def _load_q_decay(base_byte):
+                    gp = fx.inttoptr(
+                        fx.PointerType.get(T.f32, fx.AddressSpace.Global, 4),
+                        base_byte + fx.Int64(_OFF_G + 512),
+                    )
+                    return fx.Float32(
+                        fx.ptr_load(gp + fx.Int64(q_r_safe), result_type=T.f32)
+                    )
+
                 def _load_g1(base_byte):
                     gp = fx.inttoptr(
                         fx.PointerType.get(T.f32, fx.AddressSpace.Global, 16),
@@ -1747,8 +2140,20 @@ def _build_stage_b(H: int):
                 v_safe_z = (ln32 < fx.Int32(16)).select(ln32, fx.Int32(16))
 
                 def _finish_chunk_o(
-                    c_idx, bo_scaled_vec, vnew_buf_const: int, ao0, ao1, ao2, ao3
+                    c_idx,
+                    bo_scaled_vec,
+                    vnew_buf_const: int,
+                    ao0,
+                    ao1,
+                    ao2,
+                    ao3,
+                    e_in=None,
                 ):
+                    if const_expr(fragment):
+                        bo_scaled_vec = [
+                            fx.Float32(bo_scaled_vec[i]) * e_in
+                            for i in range_constexpr(8)
+                        ]
                     vn_base = fx.Int32(vnew_buf_const * 17 * STR_VT)
                     acc_av = fx.Vector.filled(16, 0.0, fx.Float32).ir_value()
                     for ts, ao_fr in ((0, ao0), (1, ao1), (2, ao2), (3, ao3)):
@@ -1827,7 +2232,16 @@ def _build_stage_b(H: int):
                         )
 
                 def _step_waves03_hs1(
-                    cur_const: int, rem_clamped, last_p, w0, w1, w2, w3, u01, u23
+                    cur_const: int,
+                    rem_clamped,
+                    last_p,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    u01,
+                    u23,
+                    dec_in=None,
                 ):
                     t_row = wid * fx.Int32(16) + ln16
                     h_buf_base = fx.Int32(cur_const * 17 * STR_H)
@@ -1866,6 +2280,8 @@ def _build_stage_b(H: int):
                     acc_v = _mfma_16x16x32_bf16(h_fr2, w2, acc_v)
                     acc_v = _mfma_16x16x32_bf16(h_fr3, w3, acc_v)
                     av = fx.Vector(acc_v)
+                    if const_expr(fragment):
+                        u01, u23 = _pin(u01), _pin(u23)
 
                     bv0 = _bf16_lo_f32(u01) - fx.Float32(av[0])
                     bv1 = _bf16_hi_f32(u01) - fx.Float32(av[1])
@@ -1902,12 +2318,15 @@ def _build_stage_b(H: int):
                         ),
                     )
 
-                    g_buf_base = fx.Int32(cur_const * 64)
-                    g_last = _load_lds_f32(p_g_f32, g_buf_base + last_p)
-                    g_t = _load_lds_f32(p_g_f32, g_buf_base + t_row)
-                    dec = m_t.select(
-                        _exp2_mul_triton_fma(g_last - g_t, _LOG2E), fx.Float32(0.0)
-                    )
+                    if const_expr(fragment):
+                        dec = dec_in
+                    else:
+                        g_buf_base = fx.Int32(cur_const * 64)
+                        g_last = _load_lds_f32(p_g_f32, g_buf_base + last_p)
+                        g_t = _load_lds_f32(p_g_f32, g_buf_base + t_row)
+                        dec = m_t.select(
+                            _exp2_mul_triton_fma(g_last - g_t, _LOG2E), fx.Float32(0.0)
+                        )
                     pk_d01 = _cvt_pk_bf16_i32(bv0 * dec, bv1 * dec)
                     pk_d23 = _cvt_pk_bf16_i32(bv2 * dec, bv3 * dec)
                     _store_lds_u16(
@@ -1948,9 +2367,15 @@ def _build_stage_b(H: int):
                     h12,
                     h13,
                     store_h: bool,
+                    decay_in=None,
                 ):
-                    g_last = _load_lds_f32(p_g_f32, fx.Int32(cur_const * 64) + last_p)
-                    g_decay = _exp2_mul_triton_fma(g_last, _LOG2E)
+                    if const_expr(fragment):
+                        g_decay = decay_in
+                    else:
+                        g_last = _load_lds_f32(
+                            p_g_f32, fx.Int32(cur_const * 64) + last_p
+                        )
+                        g_decay = _exp2_mul_triton_fma(g_last, _LOG2E)
                     vd_0 = _load_lds_v8bf16(
                         p_Vd_bf16, ln16 * fx.Int32(STR_VT) + lg16 * fx.Int32(8)
                     )
@@ -2022,18 +2447,22 @@ def _build_stage_b(H: int):
                             p_H_bf16, h_buf_base + v_safe_z * fx.Int32(STR_H) + k_off
                         )
                         acc_q = _mfma_32x32x16_bf16(h_fr, q_fr, acc_q)
-                    c0_m3 = c0 - (c0 // fx.Int32(3)) * fx.Int32(3)
-                    p0_o = fx.Int32(2) - c0_m3
-                    p_q = p0_o + ln32 * fx.Int32(3)
-                    m_q = (
-                        (ln32 < fx.Int32(22))
-                        & (p_q < fx.Int32(64))
-                        & (p_q < rem_clamped)
-                    )
-                    gq = _load_lds_f32(
-                        p_g_f32, fx.Int32(cur_const * 64) + m_q.select(p_q, fx.Int32(0))
-                    )
-                    egq = _exp2_mul_triton_add(gq, _LOG2E)
+                    if const_expr(fragment):
+                        return acc_q
+                    else:
+                        c0_m3 = c0 - (c0 // fx.Int32(3)) * fx.Int32(3)
+                        p0_o = fx.Int32(2) - c0_m3
+                        p_q = p0_o + ln32 * fx.Int32(3)
+                        m_q = (
+                            (ln32 < fx.Int32(22))
+                            & (p_q < fx.Int32(64))
+                            & (p_q < rem_clamped)
+                        )
+                        gq = _load_lds_f32(
+                            p_g_f32,
+                            fx.Int32(cur_const * 64) + m_q.select(p_q, fx.Int32(0)),
+                        )
+                        egq = _exp2_mul_triton_add(gq, _LOG2E)
                     qv = fx.Vector(acc_q)
                     return fx.Vector.from_elements(
                         [fx.Float32(qv[i]) * egq for i in range_constexpr(16)],
@@ -2118,10 +2547,19 @@ def _build_stage_b(H: int):
                     kt0_00, kt0_01, kt0_10, kt0_11 = _load_kt(ws_seq_base)
                     wf1_0, wf1_1, wf1_2, wf1_3, u1_01, u1_23 = _load_w_u(c1_byte)
                     kt1_00, kt1_01, kt1_10, kt1_11 = _load_kt(c1_byte)
-                    g_init0 = _load_g1(ws_seq_base)
-                    g_reg1 = _load_g1(c1_byte)
-                    if wid == fx.Int32(0):
-                        _store_lds_f32(p_g_f32, lane, g_init0)
+                    if const_expr(fragment):
+                        de0 = _load_decay(ws_seq_base, 0)
+                        dc0 = _load_decay(ws_seq_base, 1)
+                        de1 = _load_decay(c1_byte, 0)
+                        dc1 = _load_decay(c1_byte, 1)
+                        # Loads left pending here would shorten every wait
+                        # in the loop below.
+                        rocdl.s_waitcnt(vmcnt=0)
+                    else:
+                        g_init0 = _load_g1(ws_seq_base)
+                        g_reg1 = _load_g1(c1_byte)
+                        if wid == fx.Int32(0):
+                            _store_lds_f32(p_g_f32, lane, g_init0)
 
                     for i_pair in range(nt_pairs):
                         # --- Even chunk i_e (buf 0) ---
@@ -2136,9 +2574,20 @@ def _build_stage_b(H: int):
 
                         gpu.barrier()  # B1 (even)
                         _step_waves03_hs1(
-                            0, rem_ec, lp_e, wf0_0, wf0_1, wf0_2, wf0_3, u0_01, u0_23
+                            0,
+                            rem_ec,
+                            lp_e,
+                            wf0_0,
+                            wf0_1,
+                            wf0_2,
+                            wf0_3,
+                            u0_01,
+                            u0_23,
+                            de0,
                         )
                         wf0_0, wf0_1, wf0_2, wf0_3, u0_01, u0_23 = _load_w_u(ce_p2_byte)
+                        if const_expr(fragment):
+                            de0 = _load_decay(ce_p2_byte, 0)
 
                         gpu.barrier()  # B2 (even)
                         h0_0, h0_1, h0_2, h0_3, h1_0, h1_1, h1_2, h1_3 = (
@@ -2159,14 +2608,18 @@ def _build_stage_b(H: int):
                                 h1_2,
                                 h1_3,
                                 True,
+                                dc0,
                             )
                         )
                         kt0_00, kt0_01, kt0_10, kt0_11 = _load_kt(ce_p2_byte)
+                        if const_expr(fragment):
+                            dc0 = _load_decay(ce_p2_byte, 1)
                         # All 4 waves load g_reg0 branchlessly (broadcast L1 hit, zero
                         # CFG merge!)
-                        if wid == fx.Int32(0):
-                            _store_lds_f32(p_g_f32, fx.Int32(64) + lane, g_reg1)
-                        g_reg0 = _load_g1(ce_p2_byte)
+                        if const_expr(not fragment):
+                            if wid == fx.Int32(0):
+                                _store_lds_f32(p_g_f32, fx.Int32(64) + lane, g_reg1)
+                            g_reg0 = _load_g1(ce_p2_byte)
 
                         # --- Odd chunk i_o (buf 1) ---
                         i_o = i_e + fx.Int32(1)
@@ -2180,9 +2633,20 @@ def _build_stage_b(H: int):
 
                         gpu.barrier()  # B1 (odd)
                         _step_waves03_hs1(
-                            1, rem_oc, lp_o, wf1_0, wf1_1, wf1_2, wf1_3, u1_01, u1_23
+                            1,
+                            rem_oc,
+                            lp_o,
+                            wf1_0,
+                            wf1_1,
+                            wf1_2,
+                            wf1_3,
+                            u1_01,
+                            u1_23,
+                            de1,
                         )
                         wf1_0, wf1_1, wf1_2, wf1_3, u1_01, u1_23 = _load_w_u(co_p2_byte)
+                        if const_expr(fragment):
+                            de1 = _load_decay(co_p2_byte, 0)
 
                         gpu.barrier()  # B2 (odd)
                         h0_0, h0_1, h0_2, h0_3, h1_0, h1_1, h1_2, h1_3 = (
@@ -2203,12 +2667,16 @@ def _build_stage_b(H: int):
                                 h1_2,
                                 h1_3,
                                 True,
+                                dc1,
                             )
                         )
                         kt1_00, kt1_01, kt1_10, kt1_11 = _load_kt(co_p2_byte)
-                        if wid == fx.Int32(0):
-                            _store_lds_f32(p_g_f32, lane, g_reg0)
-                        g_reg1 = _load_g1(co_p2_byte)
+                        if const_expr(fragment):
+                            dc1 = _load_decay(co_p2_byte, 1)
+                        if const_expr(not fragment):
+                            if wid == fx.Int32(0):
+                                _store_lds_f32(p_g_f32, lane, g_reg0)
+                            g_reg1 = _load_g1(co_p2_byte)
 
                     if nt_odd:
                         c0_e = last_c * fx.Int32(64)
@@ -2217,7 +2685,16 @@ def _build_stage_b(H: int):
                         lp_e = rem_ec - fx.Int32(1)
                         gpu.barrier()
                         _step_waves03_hs1(
-                            0, rem_ec, lp_e, wf0_0, wf0_1, wf0_2, wf0_3, u0_01, u0_23
+                            0,
+                            rem_ec,
+                            lp_e,
+                            wf0_0,
+                            wf0_1,
+                            wf0_2,
+                            wf0_3,
+                            u0_01,
+                            u0_23,
+                            de0,
                         )
                         gpu.barrier()
                         h0_0, h0_1, h0_2, h0_3, h1_0, h1_1, h1_2, h1_3 = (
@@ -2238,6 +2715,7 @@ def _build_stage_b(H: int):
                                 h1_2,
                                 h1_3,
                                 False,
+                                dc0,
                             )
                         )
 
@@ -2343,6 +2821,9 @@ def _build_stage_b(H: int):
                     # Wave 4: owns ALL EVEN chunks (0, 2, 4, ...) — ZERO CFG merges!
                     qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7 = _load_q8(ws_seq_base)
                     aof0, aof1, aof2, aof3 = _load_ao4(ws_seq_base)
+                    if const_expr(fragment):
+                        eq = _load_q_decay(ws_seq_base)
+                        rocdl.s_waitcnt(vmcnt=0)
                     for i_pair in range(nt_pairs):
                         i_e = i_pair << fx.Int32(1)
                         c0_e = i_e * fx.Int32(64)
@@ -2352,21 +2833,39 @@ def _build_stage_b(H: int):
                         ie_p2_c = (ie_p2 < NT).select(ie_p2, last_c)
                         ce_p2_byte = ws_seq_base + fx.Int64(ie_p2_c) * ws_chunk_stride
 
+                        if const_expr(helpers):
+                            sl = (i_nh < fx.Int32(_HEADER_SLOTS - 1)).select(
+                                i_nh, fx.Int32(_HEADER_SLOTS - 1)
+                            )
+                            fx.ptr_store(
+                                fx.Int32(i_e).ir_value(),
+                                _gptr(ws_ptr, fx.Int32)
+                                + fx.Int64(sl * fx.Int32(32) + i_v),
+                            )
                         gpu.barrier()  # B1 (even)
                         bo_acc = _step_q_hs1(0, qf0, qf1, qf2, qf3)
+                        if const_expr(fragment):
+                            qf0, qf1, qf2, qf3 = _load_q4(ce_p2_byte, 0)
                         gpu.barrier()  # B2 (even)
                         bo_acc = _step_q_hs2(
                             0, c0_e, rem_ec, bo_acc, qf4, qf5, qf6, qf7
                         )
-                        qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7 = _load_q8(ce_p2_byte)
+                        if const_expr(fragment):
+                            qf4, qf5, qf6, qf7 = _load_q4(ce_p2_byte, 1)
+                        else:
+                            qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7 = _load_q8(
+                                ce_p2_byte
+                            )
                         gpu.barrier()  # B1 (odd)
                         _finish_chunk_o(
-                            i_e, fx.Vector(bo_acc), 0, aof0, aof1, aof2, aof3
+                            i_e, fx.Vector(bo_acc), 0, aof0, aof1, aof2, aof3, eq
                         )
                         gpu.barrier()  # B2 (odd)
                         # Place AO[i_e+2] prefetch AFTER B2(odd) so no two barriers are
                         # adjacent!
                         aof0, aof1, aof2, aof3 = _load_ao4(ce_p2_byte)
+                        if const_expr(fragment):
+                            eq = _load_q_decay(ce_p2_byte)
                     if nt_odd:
                         c0_e = last_c * fx.Int32(64)
                         rem_e = T_steps - c0_e
@@ -2378,13 +2877,16 @@ def _build_stage_b(H: int):
                             0, c0_e, rem_ec, bo_acc, qf4, qf5, qf6, qf7
                         )
                         _finish_chunk_o(
-                            last_c, fx.Vector(bo_acc), 0, aof0, aof1, aof2, aof3
+                            last_c, fx.Vector(bo_acc), 0, aof0, aof1, aof2, aof3, eq
                         )
                 else:
                     # Wave 5: owns ALL ODD chunks (1, 3, 5, ...) — non-empty work
                     # between all 4 barriers!
                     qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7 = _load_q8(c1_byte)
                     aof0, aof1, aof2, aof3 = _load_ao4(c1_byte)
+                    if const_expr(fragment):
+                        eq = _load_q_decay(c1_byte)
+                        rocdl.s_waitcnt(vmcnt=0)
                     for i_pair in range(nt_pairs):
                         i_e = i_pair << fx.Int32(1)
                         i_o = i_e + fx.Int32(1)
@@ -2405,6 +2907,7 @@ def _build_stage_b(H: int):
                                 aof1,
                                 aof2,
                                 aof3,
+                                eq,
                             )
                         gpu.barrier()  # B2 (even)
                         # Place AO[i_o] prefetch BETWEEN B2(even) and B1(odd) so
@@ -2413,13 +2916,24 @@ def _build_stage_b(H: int):
                         aof0, aof1, aof2, aof3 = _load_ao4(
                             ws_seq_base + fx.Int64(ie_p1_c) * ws_chunk_stride
                         )
+                        if const_expr(fragment):
+                            eq = _load_q_decay(
+                                ws_seq_base + fx.Int64(ie_p1_c) * ws_chunk_stride
+                            )
                         gpu.barrier()  # B1 (odd)
                         bo_acc = _step_q_hs1(1, qf0, qf1, qf2, qf3)
+                        if const_expr(fragment):
+                            qf0, qf1, qf2, qf3 = _load_q4(co_p2_byte, 0)
                         gpu.barrier()  # B2 (odd)
                         bo_acc = _step_q_hs2(
                             1, c0_o, rem_oc, bo_acc, qf4, qf5, qf6, qf7
                         )
-                        qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7 = _load_q8(co_p2_byte)
+                        if const_expr(fragment):
+                            qf4, qf5, qf6, qf7 = _load_q4(co_p2_byte, 1)
+                        else:
+                            qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7 = _load_q8(
+                                co_p2_byte
+                            )
                     if nt_odd:
                         gpu.barrier()
                         if last_c > fx.Int32(0):
@@ -2431,12 +2945,13 @@ def _build_stage_b(H: int):
                                 aof1,
                                 aof2,
                                 aof3,
+                                eq,
                             )
                         gpu.barrier()
                     else:
                         if NT > fx.Int32(0):  # noqa: SIM300
                             _finish_chunk_o(
-                                last_c, fx.Vector(bo_acc), 1, aof0, aof1, aof2, aof3
+                                last_c, fx.Vector(bo_acc), 1, aof0, aof1, aof2, aof3, eq
                             )
 
     @flyc.jit
@@ -2544,10 +3059,10 @@ def gdp_prefill_fused_gfx950_supported(
 
 def _launch_stage_a(
     mixed_qkv, conv_weight, conv_state, g, beta, slots_i64, hi_u8, cu_i32,
-    ci_i32, ws, eps, stream,
+    ci_i32, ws, eps, stream, fragment=False, helpers=False,
 ):  # fmt: skip
     _run_compiled(
-        _build_stage_a(g.shape[1]),
+        _build_stage_a(g.shape[1], fragment, helpers),
         mixed_qkv,
         conv_weight,
         conv_state,
@@ -2573,11 +3088,13 @@ def _launch_stage_a(
 
 def _launch_stage_b(
     mixed_qkv, conv_state, ws, ssm_state, output, slots_i64, hi_u8, cu_i32,
-    co_i32, nh, cs_seq_stride, stream,
+    co_i32, nh, cs_seq_stride, stream, fragment=False, helpers=False,
 ):  # fmt: skip
     grid_x = ((nh + 7) // 8) * 8 * _NV
+    if helpers and nh == ssm_state.shape[1]:
+        grid_x += ((nh + 7) // 8) * 8 * _HELPERS
     _run_compiled(
-        _build_stage_b(ssm_state.shape[1]),
+        _build_stage_b(ssm_state.shape[1], fragment, helpers),
         mixed_qkv,
         conv_state,
         ws,
@@ -2598,6 +3115,22 @@ def _launch_stage_b(
         fx.Int32(grid_x),
         stream,
     )
+
+
+def _prefill_slots_i64(prefill_slots: torch.Tensor) -> torch.Tensor:
+    slots_i64 = (
+        prefill_slots
+        if prefill_slots.dtype == torch.int64
+        else prefill_slots.to(torch.int64)
+    )
+    if slots_i64.stride(0) != 1:
+        # With MTP the state block table is [N, 1 + num_spec], so column 0 has
+        # no unit-stride axis (.to() and .contiguous() keep it on a [1] view),
+        # and FlyDSL's dynamic layout needs one.
+        slots_i64 = torch.empty(
+            slots_i64.shape, dtype=torch.int64, device=slots_i64.device
+        ).copy_(slots_i64)
+    return slots_i64
 
 
 def gdp_prefill_fused_gfx950(
@@ -2626,11 +3159,7 @@ def gdp_prefill_fused_gfx950(
     if NT == 0 or N == 0:
         return output
 
-    slots_i64 = (
-        prefill_slots
-        if prefill_slots.dtype == torch.int64
-        else prefill_slots.to(torch.int64)
-    )
+    slots_i64 = _prefill_slots_i64(prefill_slots)
     hi_u8 = has_initial_state.view(torch.uint8).contiguous()
     cu_i32 = (
         step_starts if step_starts.dtype == torch.int32 else step_starts.to(torch.int32)
@@ -2659,4 +3188,79 @@ def gdp_prefill_fused_gfx950(
         mixed_qkv, conv_state, ws, ssm_state, output, slots_i64, hi_u8, cu_i32,
         co_i32, N * H, conv_state.stride(0), stream,
     )  # fmt: skip
+    return output
+
+
+def gdp_prefill_fused_gfx950_opt(
+    mixed_qkv: torch.Tensor,  # [T, conv_dim] bf16 (token stride free)
+    conv_weight: torch.Tensor,  # [conv_dim, 4] bf16
+    conv_state: torch.Tensor,  # [slots, conv_dim, >=3] bf16 (in-place updated)
+    g: torch.Tensor,  # [T, H] fp32 contiguous
+    beta: torch.Tensor,  # [T, H, 3] fp32 contiguous
+    ssm_state: torch.Tensor,  # [slots, H, 64, 128] fp32 (in-place updated)
+    prefill_slots: torch.Tensor,  # [N] int64/int32 (stride free)
+    has_initial_state: torch.Tensor,  # [N] bool
+    query_start_loc: torch.Tensor,  # [N + 1] int32 (tokens)
+    output: torch.Tensor,  # [T, H, 64] bf16 contiguous
+    step_starts: torch.Tensor,  # [N + 1] int32 (tokens * 3)
+    chunk_indices: torch.Tensor,  # [NT, 2] int32
+    chunk_offsets: torch.Tensor,  # [N + 1] int32
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """`gdp_prefill_fused_gfx950` with the opt-in gfx950 TP1 prefill switches.
+
+    VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT selects the fragment-order packet kernels.
+    VLLM_ROCM_ML5_GFX950_GDP_SCAN_HELPERS adds their cache-warming workgroups.
+    VLLM_ROCM_ML5_TP1_PREFILL_FORK starts parked routed experts beside stage A
+    or stage B. gdp.py selects this entry only when one of them is on.
+    """
+    fragment = envs.VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT
+    helpers = fragment and envs.VLLM_ROCM_ML5_GFX950_GDP_SCAN_HELPERS
+    T_tok = mixed_qkv.shape[0]
+    if T_tok == 0:
+        return output
+    H = g.shape[1]
+    N = query_start_loc.numel() - 1
+    NT = chunk_indices.shape[0]
+    if NT == 0 or N == 0:
+        return output
+
+    slots_i64 = _prefill_slots_i64(prefill_slots)
+    hi_u8 = has_initial_state.view(torch.uint8).contiguous()
+    cu_i32 = (
+        step_starts if step_starts.dtype == torch.int32 else step_starts.to(torch.int32)
+    )
+    ci_i32 = (
+        chunk_indices
+        if chunk_indices.dtype == torch.int32
+        else chunk_indices.to(torch.int32)
+    )
+    co_i32 = (
+        chunk_offsets
+        if chunk_offsets.dtype == torch.int32
+        else chunk_offsets.to(torch.int32)
+    )
+    ws = _get_workspace(
+        mixed_qkv.device,
+        NT,
+        H,
+        _packet_bytes(fragment) // 4,
+        _HEADER_BYTES // 4 if helpers else 0,
+    )
+    stream = (
+        fx.Stream(torch.cuda.current_stream(mixed_qkv.device))
+        if mixed_qkv.is_cuda
+        else _DEFAULT_STREAM
+    )
+    tp1_fork.mark("prep")
+    _launch_stage_a(
+        mixed_qkv, conv_weight, conv_state, g, beta, slots_i64, hi_u8, cu_i32,
+        ci_i32, ws, eps, stream, fragment, helpers,
+    )  # fmt: skip
+    tp1_fork.mark("scan")
+    _launch_stage_b(
+        mixed_qkv, conv_state, ws, ssm_state, output, slots_i64, hi_u8, cu_i32,
+        co_i32, N * H, conv_state.stride(0), stream, fragment, helpers,
+    )  # fmt: skip
+    tp1_fork.launch()
     return output

@@ -280,12 +280,19 @@ def _quantize_copy(
     prefix_size: int | None,
     local_rows: torch.Tensor | None,
 ) -> ParallelLMHead:
+    staged = getattr(lm_head.quant_method, "draft_source", None)
+    source = getattr(lm_head, "weight", None) if staged is None else staged
     if (
-        not isinstance(
-            lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+        (
+            staged is None
+            and not isinstance(
+                lm_head.quant_method,
+                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+            )
         )
         or getattr(lm_head, "bias", None) is not None
-        or lm_head.weight.dtype not in (torch.float16, torch.bfloat16)
+        or not isinstance(source, torch.Tensor)
+        or source.dtype not in (torch.float16, torch.bfloat16)
     ):
         raise ValueError(
             "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
@@ -293,14 +300,14 @@ def _quantize_copy(
         )
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
-    dtype = lm_head.weight.dtype
+    dtype = source.dtype
     if prefix_size is not None and (
         lm_head.tp_size != 1
         or not 0 < prefix_size <= lm_head.org_vocab_size
         or prefix_size % lm_head.padding_size
     ):
         raise ValueError("A draft vocabulary prefix needs TP1 and aligned head rows.")
-    weight = lm_head.weight.data[:prefix_size]
+    weight = source.data[:prefix_size]
     if local_rows is not None:
         size = local_rows.numel() * lm_head.tp_size
         if (
@@ -356,14 +363,21 @@ def quantized_lm_head_copy(
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
     `local_rows` selects a fixed number of rows on each rank before quantizing.
-    The source stays unchanged. `refresh_quantized_lm_heads` re-derives the
-    same selection after a reload.
+    A staged original is consumed once during cold start. Ordinary shared
+    heads retain their source for `refresh_quantized_lm_heads` on reload.
     """
-    head = _quantize_copy(lm_head, quantization, prefix_size, local_rows)
+    staged = getattr(lm_head.quant_method, "draft_source", None) is not None
+    try:
+        head = _quantize_copy(lm_head, quantization, prefix_size, local_rows)
+    finally:
+        if staged:
+            # One cold-start attempt, including a failed draft conversion.
+            del lm_head.quant_method.draft_source
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization, prefix_size, local_rows)
+    if not staged:
+        _SOURCES[head] = (lm_head, quantization, prefix_size, local_rows)
     logger.info(
         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,

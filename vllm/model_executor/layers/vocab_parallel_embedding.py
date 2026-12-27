@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -180,7 +181,16 @@ class VocabParallelEmbeddingShardIndices:
         assert self.num_added_elements <= self.num_added_elements_padded
 
 
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
+@torch.compile(
+    dynamic=True,
+    backend=current_platform.simple_compile_backend,
+    options=(
+        {"deterministic": True}
+        if os.environ.get("TORCHINDUCTOR_DETERMINISTIC") == "1"
+        and current_platform.simple_compile_backend == "inductor"
+        else None
+    ),
+)
 def get_masked_input_and_mask(
     input_: torch.Tensor,
     org_vocab_start_index: int,

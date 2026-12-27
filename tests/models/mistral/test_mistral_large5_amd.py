@@ -397,3 +397,27 @@ def test_mtp_tp2_draft_vocab(tmp_path):
     path.write_text(json.dumps(list(range(128))))
     with pytest.raises(ValueError, match="equally split"):
         load_draft_vocab(str(path), 256, 0)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and torch.cuda.is_available()),
+    reason="requires ROCm",
+)
+@pytest.mark.parametrize("rows", [40, 64, 72, 128])
+@pytest.mark.parametrize("shape", [(3072, 1536), (3072, 768), (768, 3072), (132, 3072)])
+def test_dense_prefetch_matches_incumbent(monkeypatch, shape, rows):
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral_large5.amd import gfx950_dense_prefetch as dense
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    # Wide exponents make the output depend on the summation order.
+    x = torch.randn(rows, shape[1], device="cuda")
+    x *= torch.exp2(torch.randint(-20, 20, x.shape, device="cuda").float())
+    x, w = x.to(torch.bfloat16), torch.randn(shape, device="cuda").to(torch.bfloat16)
+    expected = rocm_unquantized_gemm_impl(x, w)
+    monkeypatch.setattr(dense, "ENABLED", True)
+    actual = dense.try_bf16(x, w)
+    if actual is not None:
+        assert torch.equal(actual, expected)

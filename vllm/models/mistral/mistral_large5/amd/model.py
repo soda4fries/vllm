@@ -56,6 +56,13 @@ from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
     get_ml5_layer_specs,
 )
+from vllm.models.mistral.mistral_large5.amd import (
+    gfx950_tp1_gdp_expert_overlap as gdp_expert_overlap,
+)
+from vllm.models.mistral.mistral_large5.amd import (
+    gfx950_tp1_prefill_fork as tp1_fork,
+)
+from vllm.models.mistral.mistral_large5.amd import gfx950_tp2_embed
 from vllm.models.mistral.mistral_large5.amd.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral_large5.amd.gfx950_tp1_route_up import (
     latent_moe_class,
@@ -338,6 +345,25 @@ class MistralLarge5DecoderLayer(nn.Module):
                 reduce_results=True,
             )
 
+        # Only GDP layers fork. A sparse MQA layer runs the indexer, which takes
+        # the same workspace-manager lane as the routed experts.
+        if (
+            isinstance(self.mlp, MistralLatentMoE)
+            and spec.is_linear_attention
+            and tp1_fork.enabled(vllm_config, self.mlp)
+        ):
+            self.mlp.tp1_prefill_fork = envs.VLLM_ROCM_ML5_TP1_PREFILL_FORK
+
+        moe = self.mlp
+        if isinstance(moe, MistralLatentMoE) and moe.tp1_mixer_capable:
+            if isinstance(self.self_attn, MistralGDPAttention):
+                moe.tp1_mixer_overlap = True
+                self.self_attn.paired_moe = moe.name
+            elif gdp_expert_overlap.mode() in ("all", "early"):
+                moe.tp1_mixer_overlap = True
+                moe.tp1_early_experts = gdp_expert_overlap.mode() == "early"
+                self.self_attn.attn.paired_moe = moe.name
+
     def forward(
         self, positions: torch.Tensor, residual_streams: torch.Tensor
     ) -> torch.Tensor:
@@ -505,7 +531,7 @@ class MistralLarge5Model(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        return gfx950_tp2_embed.embed(self.embed_tokens, input_ids)
 
     def forward(
         self,
@@ -817,9 +843,19 @@ class MistralLarge5ForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        if envs.VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS:
+            from .inductor_pins import install
+
+            install()
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        extra = vllm_config.additional_config
+        opts = extra.get("ml5_dense") if isinstance(extra, dict) else None
+        if opts is not None:
+            from .dense_screen import check_modules, configure
+
+            screen = configure(vllm_config, opts)
         self.model = MistralLarge5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -856,6 +892,9 @@ class MistralLarge5ForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._init_moe_metadata()
+        self._dense_targets = None
+        if opts is not None:
+            self._dense_targets = check_modules(self, screen)
 
     def _init_moe_metadata(self) -> None:
         self.expert_weights = []
@@ -988,12 +1027,21 @@ class MistralLarge5ForCausalLM(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         sublayer_blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
-        return prepare_ml5_weights(
-            self,
-            self.packed_modules_mapping,
-            weights,
-            lambda raw_name: map_ml5_weight_name(raw_name, sublayer_blocks),
-        )
+
+        def mapped(name):
+            return map_ml5_weight_name(name, sublayer_blocks)
+
+        if self._dense_targets:
+            from .dense_policy import audit_pairs
+
+            pairs = ((n, w) for raw, w in weights if (n := mapped(raw)) is not None)
+            return prepare_ml5_weights(
+                self,
+                self.packed_modules_mapping,
+                audit_pairs(pairs, self._dense_targets),
+                lambda name: name,
+            )
+        return prepare_ml5_weights(self, self.packed_modules_mapping, weights, mapped)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -1001,6 +1049,16 @@ class MistralLarge5ForCausalLM(
             self._prepare_weights(weights),
             mapper=self._packed_weights_mapper(),
         )
+
+    def process_weights_after_loading(self) -> None:
+        if (packed := getattr(self, "_dense_packed", None)) is not None:
+            packed.audit(self)
+        if envs.VLLM_ROCM_ML5_GFX950_CERTIFIED_HEAD != "off":
+            from .gfx950_certified_head import register
+
+            register(self)
+        if envs.VLLM_ROCM_ML5_TP2_EMBED != "off":
+            gfx950_tp2_embed.attach(self.model.embed_tokens)
 
 
 @MULTIMODAL_REGISTRY.register_processor(

@@ -528,6 +528,15 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     tl.store(dst_k_ptr + offset, val, mask=valid_block)
 
 
+@functools.cache
+def _gather_with_runtime_blocks():
+    """The gather kernel for any KV block count: the cache grows after warm-up."""
+    return triton.jit(
+        _cp_gather_indexer_quant_cache_kernel.fn,
+        do_not_specialize=["num_tokens", "num_batches", "num_blocks"],
+    )
+
+
 def cp_gather_indexer_k_quant_cache_triton(
     k_cache: torch.Tensor,  # [num_blocks, block_size, head_dim + 4]
     k_fp8: torch.Tensor,
@@ -571,7 +580,7 @@ def cp_gather_indexer_k_quant_cache_triton(
         block_tile_size,
         head_tile_size,
     )
-    if _ON_GFX950:
+    if _ON_GFX950 and not envs.VLLM_ROCM_ML5_TP2_PREFILL_WARMUP:
         _cp_gather_indexer_quant_cache_gfx950_kernel[grid](
             *kernel_args,
             cu_seqlen.shape[0] - 1,
@@ -579,7 +588,12 @@ def cp_gather_indexer_k_quant_cache_triton(
             num_blocks,
         )
     else:
-        _cp_gather_indexer_quant_cache_kernel[grid](
+        kernel = (
+            _gather_with_runtime_blocks()
+            if _ON_GFX950
+            else _cp_gather_indexer_quant_cache_kernel
+        )
+        kernel[grid](
             *kernel_args,
             num_tokens,
             cu_seqlen.shape[0] - 1,

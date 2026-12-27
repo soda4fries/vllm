@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -345,6 +346,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.speculator, "early_exit", None
         )
 
+        self._resolve_consensus = getattr(self.speculator, "resolve_consensus", None)
+
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
 
@@ -371,6 +374,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        self._c1_meta = None
+        self._c1_stage = None
+        if envs.VLLM_ROCM_ML5_C1_WINDOW:
+            from vllm.models.mistral.mistral_large5.amd import gfx950_c1_window
+
+            self._c1_stage = self._c1_meta = gfx950_c1_window.create(self)
+        elif os.getenv("NC_A7_STAGE") in ("flydsl", "triton"):
+            from vllm.models.mistral.mistral_large5.amd.gfx950_c1_stage import (
+                SingleRequestStage,
+            )
+
+            self._c1_stage = SingleRequestStage(self)
+            if os.getenv("NC_A7_META") in ("triton", "flydsl"):
+                from vllm.models.mistral.mistral_large5.amd.gfx950_c1_meta import (
+                    Metadata,
+                )
+
+                self._c1_meta = Metadata(self, os.environ["NC_A7_META"])
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
             self.pp_handler = PPHandler(
@@ -1578,6 +1599,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
     ) -> InputBatch:
+        if self._c1_stage is not None:
+            ready = self._c1_stage.try_batch(
+                self, scheduler_output, batch_req_state, batch_desc
+            )
+            if ready is not None:
+                return ready
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
@@ -1690,6 +1717,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+
+        if self._resolve_consensus is not None:
+            self._resolve_consensus(self.draft_context)
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
@@ -1847,10 +1877,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = self.model_state.select_sample_hidden_states(
-                hidden_states, input_batch
-            )
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            logits = None
+            if envs.VLLM_ROCM_ML5_GFX950_CERTIFIED_HEAD != "off":
+                from vllm.models.mistral.mistral_large5.amd import gfx950_certified_head
+
+                logits = gfx950_certified_head.try_sample_logits(
+                    self, input_batch, grammar_output, hidden_states
+                )
+            if logits is None:
+                sample_hidden_states = self.model_state.select_sample_hidden_states(
+                    hidden_states, input_batch
+                )
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -1966,6 +2004,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        if self._resolve_consensus is not None:
+            self._resolve_consensus(self.draft_context, scheduler_output, dummy_run)
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
@@ -2202,7 +2242,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
-            attn_metadata = self.model_state.prepare_attn(
+            prepare = (
+                self.model_state.prepare_attn
+                if self._c1_meta is None
+                else self._c1_meta.prepare
+            )
+            attn_metadata = prepare(
                 input_batch,
                 batch_desc.cg_mode,
                 block_tables,
@@ -2596,7 +2641,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            if (
+                self._c1_meta is None
+                or self.speculator is None
+                or self.pp_handler is not None
+                or input_batch.has_structured_output_reqs
+            ):
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )
@@ -2624,6 +2675,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
         counts = self.model_state.take_draft_counts(input_batch)
+        if counts is None and self._c1_meta is not None:
+            counts = self._c1_meta.take(input_batch)
         if counts is not None:
             return counts
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]

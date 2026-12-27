@@ -3847,6 +3847,32 @@ def test_spec_decode_padding_resumed_request_without_running_requests():
     assert out.scheduled_spec_decode_tokens[resumed.request_id] == [-1] * num_spec
 
 
+@pytest.mark.parametrize("fix", ["0", "1"])
+def test_spec_decode_padding_skipped_for_fresh_one_token_prompt(monkeypatch, fix):
+    """A one-token prompt with nothing computed runs as a prefill. Placeholders
+    would count as prompt tokens there and stay in a recurrent layer's state.
+    """
+    monkeypatch.setenv("VLLM_ROCM_ML5_SHORT_PROMPT_FIX", fix)
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    running, fresh = create_requests(num_requests=2, num_tokens=1, max_tokens=16)
+    running.request_id, fresh.request_id = "running", "fresh"
+
+    scheduler.add_request(running)
+    out = scheduler.schedule()
+    _model_output(scheduler, out, [[100]])
+    scheduler.update_draft_token_ids(DraftTokenIds(["running"], [[1, 2, 3]]))
+
+    scheduler.add_request(fresh)
+    out = scheduler.schedule()
+
+    if fix == "0":
+        assert out.num_scheduled_tokens == {"running": 4, "fresh": 4}
+        assert out.scheduled_spec_decode_tokens["fresh"] == [-1] * 3
+        return
+    assert out.num_scheduled_tokens == {"running": 4, "fresh": 1}
+    assert out.scheduled_spec_decode_tokens == {"running": [1, 2, 3]}
+
+
 def test_spec_decode_padding_skipped_for_diffusion():
     """Diffusion spec tokens are the fixed-size denoising canvas, not
     rejectable drafts: a first-decode-step request must keep its 1-token span

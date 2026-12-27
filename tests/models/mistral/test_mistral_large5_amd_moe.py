@@ -8,7 +8,12 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-from vllm.models.mistral.mistral_large5.amd import mlp, rdna_decode
+from vllm.models.mistral.mistral_large5.amd import (
+    gfx950_route_glue,
+    gfx950_route_small,
+    mlp,
+    rdna_decode,
+)
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral_large5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
@@ -340,8 +345,9 @@ def _nano_experts(intermediate):
 
 
 @pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("intermediate", [2048, 4096])
-def test_gfx950_shuffled_experts_decode_and_prefill(intermediate):
+def test_gfx950_shuffled_experts_decode_and_prefill(intermediate, stream):
     pytest.importorskip("flydsl")
     from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts_flydsl import (
         preshuffle_expert_weights,
@@ -349,8 +355,10 @@ def test_gfx950_shuffled_experts_decode_and_prefill(intermediate):
 
     raw = _nano_experts(intermediate)
     shuffled = preshuffle_expert_weights(*raw)
-    for tokens in (1, 4, 32, 160, 161, 1024):
-        x = torch.randn(tokens, 768, dtype=torch.bfloat16, device="cuda")
+    for tokens in (161, 1024, 4097) if stream else (1, 4, 32, 160, 161, 1024):
+        # Gate values on both sides of the activation's identity range.
+        scale = torch.logspace(-2, 1, tokens, device="cuda")[:, None]
+        x = (torch.randn(tokens, 768, device="cuda") * scale).bfloat16()
         ids = torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
         weights = torch.rand(tokens, 10, device="cuda").softmax(-1)
         out = torch.empty_like(x)
@@ -364,6 +372,7 @@ def test_gfx950_shuffled_experts_decode_and_prefill(intermediate):
             16.0,
             output=out,
             shuffled=True,
+            stream=stream,
         )
         run()
         graph = torch.cuda.CUDAGraph()
@@ -382,6 +391,47 @@ def test_gfx950_shuffled_experts_decode_and_prefill(intermediate):
             out.zero_()
             graph.replay()
             assert torch.equal(out, saved)
+
+
+def test_gfx950_stream_activation_keeps_fp8_codes():
+    """Every BF16 gate value gives the FP8 codes and block scale of the tanh formula."""
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter")
+    from vllm.models.mistral.mistral_large5.amd import gfx950_experts_stream as stream
+
+    def round8(v):
+        return (65536 * v.double() - (65535 * v).double()).float()
+
+    def scale_exponent(s):
+        return (
+            torch.frexp((s / 224).clamp_min(2.0**-126).double())[1]
+            - (torch.frexp(s / 224)[0] == 0.5).int()
+        )
+
+    def codes(s):
+        # The value's own block scale and every larger one that keeps it above zero.
+        v = s.double() * torch.exp2(-scale_exponent(s) - torch.arange(20.0)[:, None])
+        step = torch.exp2((torch.frexp(v)[1] - 1).clamp_min(-6) - 3.0)
+        return torch.round(v / step) * step
+
+    bits = torch.arange(0x4281, dtype=torch.int32)  # 0 to 64, where the clamp is flat
+    g = bits.short().view(torch.bfloat16).float()
+    g = g[g > 2.0**-50]
+    expected = (16 * torch.tanh(g / 16)).bfloat16().float().square().bfloat16().float()
+
+    y = g / 64
+    r = torch.full_like(y, stream.RELU2_POLY[-1])
+    for a in stream.RELU2_POLY[-2::-1]:
+        r = (r.double() * y.double() + a).float()
+    full = (16 * round8((r * y).clamp(0, 1))).square().bfloat16().float()
+
+    quarter = (g / 2).square()
+    small = quarter.view(torch.int32) <= stream.IDENTITY_MAX
+    identity = 4 * quarter.bfloat16().float()
+    assert g[small].max() == 1.453125
+    for got, where in ((full, slice(None)), (identity, small)):
+        assert torch.equal(codes(got[where]), codes(expected[where]))
+        assert torch.equal(scale_exponent(got[where]), scale_exponent(expected[where]))
 
 
 @pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
@@ -785,6 +835,93 @@ def test_gfx950_router_sigmoid_rounding():
     ref = scores.argsort(descending=True, stable=True)[:, :10]
     assert torch.equal(ids, ref.int())
     assert torch.equal(weights, scores.gather(1, ref))
+
+
+@pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+@pytest.mark.parametrize("backend", ["triton", "flydsl"])
+@pytest.mark.parametrize("tokens", [40, 72, 96, 128])
+def test_gfx950_fused_router_and_down_projection(backend, tokens):
+    """Zero-sum rows leave only rounding noise, so any other K order fails."""
+    from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
+        split_bf16x3,
+    )
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        rocm_bf16x3_router_gemm_dispatch_impl,
+    )
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    torch.manual_seed(tokens)
+    half = torch.randn(tokens + 1280, 1536, device="cuda").to(torch.bfloat16)
+    order = torch.randperm(3072, device="cuda")
+    x = torch.cat((half[:tokens], half[:tokens]), 1)[:, order]
+    w = torch.cat((half[tokens:], -half[tokens:]), 1)[:, order].contiguous()
+    gate, down = w[:512], w[512:]
+    if backend == "flydsl":
+        fly = pytest.importorskip(
+            "vllm.models.mistral.mistral_large5.amd.gfx950_route_glue_fly"
+        )
+        logits, latent = fly.route_gemm(x, fly.pack_weights(gate, down))
+    else:
+        logits, latent = gfx950_route_glue.route_gemm(x, w)
+    split = split_bf16x3(gate.float())
+    expected = rocm_bf16x3_router_gemm_dispatch_impl(x, gate.float(), split)
+    assert torch.equal(logits, expected)
+    assert torch.equal(latent, rocm_unquantized_gemm_impl(x, down))
+
+
+@pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+@pytest.mark.parametrize("zero_sum", [False, True])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
+def test_gfx950_two_launch_route(tokens, zero_sum, monkeypatch):
+    """Zero-sum rows leave only rounding noise, so any other K order fails."""
+    from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
+        split_bf16x3,
+    )
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        rocm_bf16x3_router_gemm_dispatch_impl,
+    )
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    experts = pytest.importorskip(
+        "vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts_flydsl"
+    )
+    torch.manual_seed(tokens)
+    half = torch.randn(tokens + 1280, 1536, device="cuda").to(torch.bfloat16)
+    order = torch.randperm(3072, device="cuda")
+    sign = -1 if zero_sum else 1
+    x = torch.cat((half[:tokens], half[:tokens]), 1)[:, order].contiguous()
+    w = torch.cat((half[tokens:], sign * half[tokens:]), 1)[:, order].contiguous()
+    gate, down = w[:512] * 0.05, w[512:]
+    # Coarse biases tie many saturated scores.
+    bias = (torch.randn(512, device="cuda") * 8).round() / 64
+    padding = torch.arange(tokens, device="cuda") % 3 == 1
+    monkeypatch.setattr(gfx950_route_small, "get_moe_padding_mask", lambda _: padding)
+
+    latent, ids, weights, tables = gfx950_route_small._route(x, gate, down, bias, 2.5)
+
+    split = split_bf16x3(gate.float())
+    logits = rocm_bf16x3_router_gemm_dispatch_impl(x, gate.float(), split)
+    expected = rdna_decode.route(logits, bias, padding, 2.5, sigmoid=True)
+    assert torch.equal(latent, rocm_unquantized_gemm_impl(x, down))
+    assert torch.equal(weights, expected[0])
+    assert torch.equal(ids, expected[1])
+
+    served = experts.new_tables(latent)
+    pointers = [t.data_ptr() for t in (latent, *served[:2], ids, *served[2:])]
+    experts.compile_prep_quant_sort()(
+        *pointers,
+        ids.numel(),
+        tokens,
+        served[2].shape[0],
+        torch.cuda.current_stream(),
+    )
+
+    def blocks(tables):
+        codes, scales, expert, count, routes, total = (t.tolist() for t in tables)
+        rows = [sorted(routes[16 * b :][: count[b]]) for b in range(total[0])]
+        return codes, scales, expert[: total[0]], count[: total[0]], rows
+
+    assert blocks(tables) == blocks(served)
 
 
 @pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")

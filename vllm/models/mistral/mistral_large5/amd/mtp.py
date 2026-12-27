@@ -37,7 +37,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral_large5.amd import is_rdna
+from vllm.models.mistral.mistral_large5.amd import gfx950_tp2_embed, is_rdna
 from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
     exclude_ml5_draft_latent_projections_without_fp8_scales,
 )
@@ -47,7 +47,7 @@ from vllm.models.mistral.mistral_large5.amd.model import (
     prepare_ml5_weights,
 )
 from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950, GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
     SparseMQAMetadata,
@@ -160,7 +160,9 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         self.has_shortcut = bool(getattr(config, "latent_moe_shortcut", False))
         self.mlp: MistralLatentMoE | ClampedReLU2FeedForward
         if is_moe:
-            self.mlp = MistralLatentMoE(
+            from .gfx950_draft_window import draft_class
+
+            self.mlp = draft_class(vllm_config, self.has_shortcut)(
                 vllm_config=vllm_config,
                 config=config,
                 prefix=f"{prefix}.mlp",
@@ -200,6 +202,12 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
+        local = early_input = None
+        if rows is None and isinstance(self.mlp, MistralLatentMoE) and self.mlp.overlap:
+            assert self.mlp.shortcut_norm is not None
+            early_input = self.mlp.shortcut_norm(residual)
+            local = self.mlp.fork(early_input)
+
         if normed_bf16 is None:
             attn_out = self.self_attn(normed_attn, query_rows=rows)
         else:
@@ -220,12 +228,14 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             )
 
         if isinstance(self.mlp, MistralLatentMoE):
-            if self.has_shortcut:
+            if early_input is not None:
+                routed_in = early_input
+            elif self.has_shortcut:
                 assert shortcut_in is not None and self.mlp.shortcut_norm is not None
                 routed_in = self.mlp.shortcut_norm(shortcut_in)
             else:
                 routed_in = normed_ffn
-            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in, local)
             if final_norm is not None:
                 return torch.ops.vllm.ml5_draft_add_norm(
                     routed_out,
@@ -355,7 +365,7 @@ class MistralLarge5MTPModel(nn.Module):
         return None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        return gfx950_tp2_embed.embed(self.embed_tokens, input_ids)
 
     def forward(
         self,
@@ -433,6 +443,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         draft_quant_config = get_draft_quant_config(vllm_config)
         if draft_quant_config is not None:
+            extra = vllm_config.additional_config
+            if isinstance(extra, dict) and "ml5_dense" in extra:
+                # MTP inherits a copy of target overrides. Keep its native body.
+                draft_quant_config.online_quantization_config = None
             configure_quant_config(draft_quant_config, type(self))
             draft_load_config = (
                 speculative_config.draft_load_config or vllm_config.load_config
@@ -487,6 +501,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             path = envs.VLLM_MISTRAL_GFX1151_DRAFT_VOCAB
             if path and tp != 1:
                 raise ValueError("VLLM_MISTRAL_GFX1151_DRAFT_VOCAB requires TP1.")
+        elif (
+            GFX950
+            and tp <= (2 if envs.VLLM_ROCM_ML5_TP2_ASSIST else 1)
+            and envs.VLLM_ROCM_ML5_DRAFT_SHORTLIST
+        ):
+            self.draft_vocab_greedy_remap = True
         self.draft_head_prefix_size = extra.get("draft_head_prefix_size")
         if speculative_config.draft_lm_head_quantization is not None:
             self.logits_processor.head_dtype = draft_model_config.head_dtype
@@ -581,8 +601,16 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         # Sorted IDs preserve first-index tie breaking without a full scatter.
         from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
-        logits = self.logits_processor(self.lm_head, hidden_states)
-        return self.draft_vocab_ids[greedy_argmax(logits)]
+        if GFX950 and envs.VLLM_ROCM_ML5_DRAFT_SHORTLIST:
+            from vllm.models.mistral.mistral_large5.amd.gfx950_draft_shortlist import (
+                greedy_ids,
+            )
+
+            ids = greedy_ids(self.lm_head, hidden_states)
+            if ids is not None:
+                return ids
+        ids = greedy_argmax(self.logits_processor(self.lm_head, hidden_states))
+        return self.draft_vocab_ids[ids] if hasattr(self, "draft_vocab_ids") else ids
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")

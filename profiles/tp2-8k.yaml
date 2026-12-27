@@ -1,0 +1,27 @@
+served-model-name: nemochonk
+tokenizer-mode: mistral
+config-format: mistral
+load-format: mistral
+safetensors-load-strategy: lazy
+reasoning-parser: mistral
+tool-call-parser: mistral
+enable-auto-tool-choice: true
+tensor-parallel-size: 2
+max-num-batched-tokens: 16384
+max-model-len: 135168
+enable-prefix-caching: false
+max-logprobs: 0
+speculative-config:
+  method: mtp
+  num_speculative_tokens: 3
+  draft_lm_head_quantization: fp8
+kv-cache-dtype: bfloat16
+compilation-config:
+  prefill_cudagraph_capture_token_sizes:
+  - 1
+  - 4
+  - 512
+  decode_cudagraph_capture_request_sizes:
+  - 1
+  inductor_compile_config:
+    deterministic: true

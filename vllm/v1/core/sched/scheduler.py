@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -1510,15 +1511,23 @@ class Scheduler(SchedulerInterface):
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
 
-                    # Pad new decode requests to uniform spec decoding size to
-                    # preserve full cudagraph for this step.
+                    # Pad resumed decode requests to uniform spec decoding size to
+                    # preserve full cudagraph for this step. A fresh one-token
+                    # prompt runs as a prefill, so padding saves no graph, and
+                    # recurrent layers would keep the placeholders in their state.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
-                        and (scheduled_running_reqs or num_computed_tokens > 0)
+                        and (
+                            num_computed_tokens > 0
+                            or (
+                                scheduled_running_reqs
+                                and not envs.VLLM_ROCM_ML5_SHORT_PROMPT_FIX
+                            )
+                        )
                     ):
                         padded_num_tokens = 1 + self.num_spec_tokens
                         # Pad only when there is room for the sampled token(s).

@@ -526,13 +526,30 @@ def rocm_unquantized_gemm_impl(
 
     cu_count = num_compute_units()
 
+    if envs.VLLM_ROCM_ML5_DENSE_PREFETCH and bias is None:
+        from vllm.models.mistral.mistral_large5.amd.gfx950_dense_prefetch import (
+            try_bf16,
+        )
+
+        if (out := try_bf16(x, weight)) is not None:
+            return out
+
     if (
         envs.VLLM_MISTRAL_BF16_FLYDSL
         and on_gfx950()
         and cu_count == 256
         and bias is None
-        and n in (4, 12, 16, 24, 32, 48, 64)
-        and (m, k) in ((768, 3072), (3072, 768), (3072, 1536), (132, 3072))
+        and (
+            (
+                n in (4, 12, 16, 24, 32, 48, 64)
+                and (m, k) in ((768, 3072), (3072, 768), (3072, 1536), (132, 3072))
+            )
+            or (
+                envs.VLLM_ROCM_ML5_BF16_M128
+                and n in range(72, 129, 8)
+                and (m, k) == (3072, 768)
+            )
+        )
         and x.dtype == weight.dtype == torch.bfloat16
         and envs.VLLM_ROCM_USE_SKINNY_GEMM
         and rocm_aiter_ops.is_tgemm_enabled()

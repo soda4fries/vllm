@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, get_args
 
@@ -35,8 +36,12 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
     @classmethod
     def specialize(cls, spec: "SpeculativeConfig") -> type[SpeculatorConfig]:
         if not spec.use_multi_module_mtp():
+            assist = envs.VLLM_MISTRAL_MTP_SUFFIX_ASSIST
+            consensus = envs.VLLM_MISTRAL_MTP_SUFFIX_CONSENSUS
+            if assist and consensus:
+                raise ValueError("Choose one ML5 MTP suffix mode")
             if (
-                envs.VLLM_MISTRAL_MTP_SUFFIX_ASSIST
+                (assist or consensus)
                 and spec.num_speculative_tokens == 3
                 and spec.draft_model_config is not None
                 and spec.draft_model_config.hf_config.model_type == "mistral_large5_mtp"
@@ -45,6 +50,10 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
                 from vllm.platforms.rocm import on_gfx950
 
                 if on_gfx950() and find_spec(_SUFFIX_MODULE) is not None:
+                    if consensus and os.getenv("NC_A7_SKIP") == "1":
+                        return _SkipConsensusConfig
+                    if consensus:
+                        return _ConsensusMTPSpeculatorConfig
                     return _SuffixMTPSpeculatorConfig
             return cls
         # Imported lazily since it imports this module.
@@ -169,3 +178,13 @@ class _SuffixMTPSpeculatorConfig(MTPSpeculatorConfig):
 
     def hash_factors(self) -> list[Any]:
         return [*super().hash_factors(), self.speculator_class]
+
+
+class _ConsensusMTPSpeculatorConfig(_SuffixMTPSpeculatorConfig):
+    speculator_class = f"{_SUFFIX_MODULE}.ConsensusMTPSpeculator"
+
+
+class _SkipConsensusConfig(_ConsensusMTPSpeculatorConfig):
+    speculator_class = (
+        "vllm.v1.worker.gpu.spec_decode.mtp.consensus_skip.SkipConsensusMTPSpeculator"
+    )

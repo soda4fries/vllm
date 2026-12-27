@@ -226,6 +226,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         return max_decode_query_len(vllm_config)
 
     reorder_batch_threshold: int = 1
+    # Whether the layers read the FLA chunk tables and the tables of the Triton
+    # causal_conv1d in a step without decodes.
+    builds_prefill_tables: bool = True
 
     def __init__(
         self,
@@ -671,7 +674,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         cu_seqlens=prefill_query_start_loc,
                     )
                 )
-            elif self.gdn_prefill_backend != "flashinfer":
+            elif self.gdn_prefill_backend != "flashinfer" and (
+                self.builds_prefill_tables or num_decodes > 0
+            ):
                 # FlashInfer's chunk kernel consumes cu_seqlens directly and
                 # never reads chunk_indices/chunk_offsets, so skip the FLA
                 # metadata (CPU compute + H2D copies) entirely.
@@ -693,14 +698,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             if spec_sequence_masks_cpu is not None:
                 has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
                 assert non_spec_query_start_loc_cpu is not None
-            nums_dict, batch_ptr, token_chunk_offset_ptr = (
-                compute_causal_conv1d_metadata(
-                    prefill_query_start_loc_cpu
-                    if convolve_decodes_separately
-                    else non_spec_query_start_loc_cpu,
-                    device=query_start_loc.device,
+            if self.builds_prefill_tables or num_decodes > 0:
+                nums_dict, batch_ptr, token_chunk_offset_ptr = (
+                    compute_causal_conv1d_metadata(
+                        prefill_query_start_loc_cpu
+                        if convolve_decodes_separately
+                        else non_spec_query_start_loc_cpu,
+                        device=query_start_loc.device,
+                    )
                 )
-            )
             if current_platform.is_rocm():  # AITER FlyDSL prefill convolution
                 non_spec_query_lens_host = torch.diff(
                     non_spec_query_start_loc_cpu

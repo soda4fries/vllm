@@ -8,6 +8,10 @@ occurrence of its last `SUFFIX_LEN` committed tokens inside the last
 followed that occurrence, draft tokens 2..K are replaced with the tokens that
 followed it. The target verifies the updated proposals. Sampled, padded,
 prefilling and too-short rows keep the original drafts.
+
+Suffix consensus (VLLM_MISTRAL_MTP_SUFFIX_CONSENSUS=1) instead needs the two
+latest earlier occurrences of the suffix: when their next K tokens agree, all
+K drafts are replaced, whatever the MTP proposed.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -44,6 +48,7 @@ def _mtp_suffix_assist_kernel(
     K_PO2: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
+    CONSENSUS: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b)
@@ -77,11 +82,28 @@ def _mtp_suffix_assist_kernel(
 
     k = tl.arange(0, K_PO2)
     cont = tl.load(row + best + k, mask=k < K, other=0).to(tl.int64)
-    first = tl.sum(tl.where(k == 0, cont, 0))
-    d0 = tl.load(draft_tokens_ptr + b * draft_stride)
-    if d0 != first:
-        return
-    tl.store(draft_tokens_ptr + b * draft_stride + k, cont, mask=(k >= 1) & (k < K))
+    if CONSENSUS:
+        second = tl.full((), -1, tl.int64)
+        for start in tl.static_range(0, WINDOW, BLOCK):
+            q = q_lo + start + tl.arange(0, BLOCK).to(tl.int64)
+            ok = (q <= q_hi) & (q < best)
+            for j in tl.static_range(0, S):
+                want = tl.load(row + (T - S + j))
+                got = tl.load(row + (q - S + j), mask=ok, other=-1)
+                ok = ok & (got == want)
+            second = tl.maximum(second, tl.max(tl.where(ok, q, -1), axis=0))
+        if second < 0:
+            return
+        other = tl.load(row + second + k, mask=k < K, other=0).to(tl.int64)
+        if tl.sum(tl.where(k < K, (cont != other).to(tl.int32), 0)) != 0:
+            return
+        tl.store(draft_tokens_ptr + b * draft_stride + k, cont, mask=k < K)
+    else:
+        first = tl.sum(tl.where(k == 0, cont, 0))
+        d0 = tl.load(draft_tokens_ptr + b * draft_stride)
+        if d0 != first:
+            return
+        tl.store(draft_tokens_ptr + b * draft_stride + k, cont, mask=(k >= 1) & (k < K))
 
 
 def mtp_suffix_assist(
@@ -92,6 +114,7 @@ def mtp_suffix_assist(
     temperature: torch.Tensor,  # [max_num_reqs] fp32
     num_sampled: torch.Tensor,  # [num_reqs] int32
     window: int = WINDOW,
+    consensus: bool = False,
 ) -> None:
     num_reqs, k = draft_tokens.shape
     if num_reqs == 0 or k < 2:
@@ -113,10 +136,13 @@ def mtp_suffix_assist(
         K_PO2=triton.next_power_of_2(k),
         WINDOW=window,
         BLOCK=block,
+        CONSENSUS=consensus,
     )
 
 
 class SuffixMTPSpeculator(MTPSpeculator):
+    consensus = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -128,7 +154,8 @@ class SuffixMTPSpeculator(MTPSpeculator):
         # The draft temperature can be zero on a sampled request.
         self.target_temperature: torch.Tensor | None = None
         logger.info(
-            "MTP suffix assist on: %s, suffix %d, window %d",
+            "MTP suffix %s on: %s, suffix %d, window %d",
+            "consensus" if self.consensus else "assist",
             type(self).__name__,
             SUFFIX_LEN,
             WINDOW,
@@ -148,5 +175,10 @@ class SuffixMTPSpeculator(MTPSpeculator):
                 self.idx_mapping[: input_batch.num_reqs],
                 self.target_temperature,
                 kwargs["num_sampled"] if "num_sampled" in kwargs else args[4],
+                consensus=self.consensus,
             )
         return draft_tokens
+
+
+class ConsensusMTPSpeculator(SuffixMTPSpeculator):
+    consensus = True

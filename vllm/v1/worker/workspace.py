@@ -84,6 +84,10 @@ class WorkspaceManager:
         ]
         self._locked: bool = False
 
+    @property
+    def num_lanes(self) -> int:
+        return self._num_lanes
+
     @staticmethod
     def _workspace_size_bytes(workspace: torch.Tensor | None) -> int:
         """Get size of workspace in bytes."""

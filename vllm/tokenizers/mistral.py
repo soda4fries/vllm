@@ -33,6 +33,7 @@ from pydantic import ValidationError
 from sentencepiece import SentencePieceProcessor
 from transformers.tokenization_mistral_common import MistralCommonBackend
 
+from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -44,6 +45,7 @@ from vllm.tokenizers.detokenizer_utils import (
     decode_utf8_with_offsets,
 )
 from vllm.tokenizers.protocol import SupportsPromptOffsets, TokenizerLike
+from vllm.tokenizers.tekken_split import enable_split_encode
 
 if TYPE_CHECKING:
     import llguidance
@@ -275,6 +277,9 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
         self.is_spm = isinstance(self.tokenizer, SentencePieceTokenizer)
         if not (self.is_tekken or self.is_spm):
             raise TypeError(f"Unsupported tokenizer: {type(self.tokenizer)}")
+        if envs.VLLM_ROCM_ML5_SPLIT_ENCODE and self.is_tekken:
+            enabled = enable_split_encode(self.tokenizer._model)
+            logger.info("Encoding of long prompts on several threads: %s", enabled)
 
         # Reverse order to ensure that the lowest token id is kept.
         self._vocab_dict = {

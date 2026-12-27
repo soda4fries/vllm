@@ -147,6 +147,13 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        if getattr(lm_head.quant_method, "fp32_logits", False):
+            logits = lm_head.quant_method.apply(
+                lm_head, hidden_states, bias=embedding_bias
+            )
+            if self.head_dtype != torch.float32 or logits.dtype != torch.float32:
+                raise ValueError("Expected FP32 target logits")
+            return logits
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
@@ -199,6 +206,13 @@ class LogitsProcessor(PluggableLayer):
         # Get the logits for the next tokens.
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if skip_gather:
+            return logits
+
+        if getattr(lm_head.quant_method, "fp32_logits", False):
+            if lm_head.tp_size > 1:
+                logits = tensor_model_parallel_all_gather(logits, dim=-1)
+            if logits.shape != (*hidden_states.shape[:-1], self.org_vocab_size):
+                raise ValueError("Expected full-vocabulary FP32 target logits")
             return logits
 
         # Gather logits for TP

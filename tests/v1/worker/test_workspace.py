@@ -46,6 +46,13 @@ def test_workspace_lane_count_is_dspark_only(
     assert _num_workspace_lanes(config) == expected
 
 
+def test_early_experts_add_a_workspace_lane(monkeypatch) -> None:
+    config = cast(VllmConfig, _VllmConfig(_SpecConfig(False)))
+    for mode, expected in (("off", 1), ("gdp", 1), ("all", 1), ("early", 2)):
+        monkeypatch.setenv("VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP", mode)
+        assert _num_workspace_lanes(config) == expected
+
+
 def test_workspace_lanes_do_not_alias_and_restore_context(monkeypatch) -> None:
     monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: 0)
     manager = workspace.WorkspaceManager(

@@ -567,6 +567,15 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         self.fp8_linear.process_weights_after_loading(layer)
         expose_input_quant_key(layer, self.fp8_linear)
         self.release_requantization_source_weights(layer)
+        if envs.VLLM_ROCM_ML5_DRAFT_SHORTLIST:
+            from vllm.models.mistral.mistral_large5.amd import rdna_decode
+
+            if rdna_decode.GFX950:
+                from vllm.models.mistral.mistral_large5.amd import (
+                    gfx950_draft_shortlist as shortlist,
+                )
+
+                shortlist.attach(layer)
 
         layer._already_called_process_weights_after_loading = True
 

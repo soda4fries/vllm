@@ -1,0 +1,361 @@
+# MI355X gfx950. Use tools/mi_rc2.py on the frozen branch in a fresh process.
+# Merge env with rows[ROW].env, replacing @SRC@ with the absolute checkout.
+# Null unsets a variable. Use an empty private /cache for each start.
+# O128 requires c64 MTP1. The same request at c16 MTP3 selects O64.
+# XOP1 keeps the fork off. A6 applies exclusively to deterministic TP2 8K.
+# The stride fix is unconditional. The v6.5 digest identifies the source of
+# the two compiler hooks. The RC runtime is identified by vllm_tree.
+candidate: rc/mi-released-rc2
+precision: Released
+status: pending GPU qualification
+release: e63f1fd760c3ad0786923bc0f691ec410c9d5b50
+mi_trunk: 7396263be1f00eb977093535de25b96dc97baf52
+runtime_commit: fc3ec5fa12168b9d342be161ad370c49b1142447
+stride_fix: d7c0aec9ab
+vllm_tree: 1b098aa1140d497703f9daf5532b7823b52bcd47
+image: docker.io/vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d
+requires:
+- mistral-common[image]==2.0.0rc1
+model: /models/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2
+snapshot: 734979ee6f2e51b194a223139ce58b00f7a6dde2
+v65_source_manifest_sha256: 27279782475873be20739b94e372973ddb54106e1614d57d96e5b6af99f8702d
+excluded_files:
+- vllm/models/mistral/mistral_large5/amd/gfx950_token_mqa.py
+- vllm/models/mistral/mistral_large5/amd/gfx950_token_mqa_fly.py
+- vllm/models/mistral/mistral_large5/amd/gfx950_dense_prefetch.py
+- vllm/models/mistral/mistral_large5/amd/gfx950_route_glue.py
+- vllm/models/mistral/mistral_large5/amd/gfx950_route_glue_fly.py
+- vllm/models/mistral/mistral_large5/amd/gfx950_wrn_fast.py
+switches:
+  OP0: VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS
+  PF6: VLLM_ROCM_ML5_GFX950_GDP_PREFILL
+  A5:
+  - VLLM_ROCM_ML5_OVERLAP_64
+  - VLLM_ROCM_ML5_OVERLAP_128
+  - scheduler-cls
+  patch_B:
+  - VLLM_ROCM_ML5_W1_ACT
+  - VLLM_ROCM_ML5_SUM_NORM
+  - VLLM_ROCM_ML5_GDP_CONV_WINDOW
+  - VLLM_ROCM_ML5_BF16_M128
+  A13: VLLM_ROCM_ML5_WINDOW_CONV
+  XOP1:
+  - VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP
+  - VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS
+  - VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT
+  - VLLM_ROCM_ML5_TP1_PREFILL_FORK
+  v6.5:
+  - TORCHINDUCTOR_DETERMINISTIC
+  - compilation-config.inductor_compile_config.deterministic
+  - VLLM_TRITON_FORCE_FIRST_CONFIG
+  - VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE
+  - VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS
+  A6:
+  - VLLM_ROCM_ML5_TP2_SHARED_OVERLAP
+  - VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP
+qualification:
+- Verify image, native libraries, tuned CSV set and model snapshot.
+- Check dispatch and deterministic restarts with all three OP0 pins.
+- Run unchanged lossless prompt and H20 gates on each topology.
+- Compare natural MTP and forced rejection with matched pinned AR.
+- Require zero timed JIT and no TP2 Inductor timing selections on either rank.
+- Re-time TP2 8K with v6.5 fixed and A6 off versus on before publication.
+timing:
+  independent_starts: 3
+  num_warmups: 2
+  temperature: 0
+  ignore_eos: true
+  random_range_ratio: 0
+env:
+  AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: /usr/local/lib/python3.14/dist-packages/aiter/configs/a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/usr/local/lib/python3.14/dist-packages/aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/usr/local/lib/python3.14/dist-packages/aiter/configs/model_configs/kimik2_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/usr/local/lib/python3.14/dist-packages/aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/usr/local/lib/python3.14/dist-packages/aiter/configs/model_configs/kimik3_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/usr/local/lib/python3.14/dist-packages/aiter/configs/model_configs/minimax_m3_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:@SRC@/benchmarks/kernels/nemochonk_gfx950_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv
+  FLYDSL_RUNTIME_CACHE_DIR: /cache/flydsl
+  HF_HUB_OFFLINE: '1'
+  NC48_ML5_MX8_UP: 'off'
+  NC48_ML5_WINDOW_CONV: null
+  NC48_OP2_MX8_UP: 'off'
+  NC48_R9700_DRAFT_VOCAB: null
+  NC48_R9700_MTP_DEPTH: '0'
+  NC48_STRIX_GDP_WARMUP: '0'
+  NC_A7_DOT: null
+  NC_A7_META: null
+  NC_A7_PIPE: null
+  NC_A7_ROUTE: null
+  NC_A7_SKIP: null
+  NC_A7_STAGE: null
+  OMP_NUM_THREADS: '1'
+  ROCPROFILER_REGISTER_ENABLED: '0'
+  TORCHINDUCTOR_CACHE_DIR: /cache/inductor
+  TRITON_CACHE_DIR: /cache/triton
+  VLLM_BATCH_INVARIANT: null
+  VLLM_CACHE_ROOT: /cache/vllm
+  VLLM_DISABLE_COMPILE_CACHE: '1'
+  VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: '0'
+  VLLM_MISTRAL_BF16_FLYDSL: '1'
+  VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+  VLLM_MISTRAL_GFX1151_W2_ZSKIP: '0'
+  VLLM_MISTRAL_GFX1201_W2_ZSKIP: '0'
+  VLLM_MISTRAL_GFX950_MOE_PREFILL: flydsl
+  VLLM_MISTRAL_MTP_SUFFIX_ASSIST: '0'
+  VLLM_MISTRAL_MTP_SUFFIX_CONSENSUS: '0'
+  VLLM_MISTRAL_WIDE_RES_FLYDSL: '1'
+  VLLM_NO_USAGE_STATS: '1'
+  VLLM_RELOAD_MODE: layerwise
+  VLLM_ROCM_GFX1201_PACKED_HEAD: '0'
+  VLLM_ROCM_LOSSLESS_PACK: '0'
+  VLLM_ROCM_ML5_DENSE_PREFETCH: null
+  VLLM_ROCM_ML5_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN: null
+  VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: '0'
+  VLLM_ROCM_ML5_INDEXER_ALL_FIT: '0'
+  VLLM_ROCM_ML5_INDEXER_PREFILL: 'off'
+  VLLM_ROCM_ML5_LATE_EXPERTS: null
+  VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: '0'
+  VLLM_ROCM_ML5_OP7_SUM_NORM: 'off'
+  VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS: '1'
+  VLLM_ROCM_ML5_ROUTE_GLUE: null
+  VLLM_ROCM_ML5_TOKEN_MQA: null
+  VLLM_ROCM_ML5_TP1_H24_PIPELINE: '0'
+  VLLM_ROCM_ML5_TP1_PREFILL_FORK: 'off'
+  VLLM_ROCM_ML5_WIDE_PREFILL: '0'
+  VLLM_ROCM_ML5_WRN_FAST: null
+  VLLM_ROCM_RDNA_ALLREDUCE_LARGE: null
+  VLLM_ROCM_RDNA_INVARIANT: '0'
+  VLLM_ROCM_RDNA_SORTED_PREFILL: '0'
+  VLLM_ROCM_USE_AITER: '1'
+  VLLM_ROCM_USE_AITER_CUSTOM_AR: '1'
+  VLLM_TRITON_FORCE_FIRST_CONFIG: '1'
+rows:
+  tp1-c1:
+    config: profiles/released.yaml
+    tp: 1
+    concurrency: 1
+    input_tokens: 1024
+    output_tokens: 512
+    prompts: 10
+    seed: 1042
+    mtp: 3
+    extra_args:
+    - --kv-cache-memory-bytes
+    - '206158430208'
+    - --max-num-batched-tokens
+    - '16384'
+    env:
+      TORCHINDUCTOR_DETERMINISTIC: null
+      VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+      VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '1'
+      VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '1'
+      VLLM_ROCM_GFX950_LARGE_AR: '0'
+      VLLM_ROCM_ML5_BF16_M128: '0'
+      VLLM_ROCM_ML5_GDP_CONV_WINDOW: '0'
+      VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '0'
+      VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+      VLLM_ROCM_ML5_OVERLAP_128: '0'
+      VLLM_ROCM_ML5_OVERLAP_64: '0'
+      VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+      VLLM_ROCM_ML5_SUM_NORM: '0'
+      VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: 'off'
+      VLLM_ROCM_ML5_TP1_ROUTE_UP: '1'
+      VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: '0'
+      VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: '0'
+      VLLM_ROCM_ML5_W1_ACT: '0'
+      VLLM_ROCM_ML5_WINDOW_CONV: 'off'
+  tp1-c8:
+    config: profiles/c8-pf6.yaml
+    tp: 1
+    concurrency: 8
+    input_tokens: 1024
+    output_tokens: 512
+    prompts: 32
+    seed: 8042
+    mtp: 3
+    env:
+      TORCHINDUCTOR_DETERMINISTIC: null
+      VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+      VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '1'
+      VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '1'
+      VLLM_ROCM_GFX950_LARGE_AR: '0'
+      VLLM_ROCM_ML5_BF16_M128: '0'
+      VLLM_ROCM_ML5_GDP_CONV_WINDOW: '0'
+      VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '1'
+      VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+      VLLM_ROCM_ML5_OVERLAP_128: '0'
+      VLLM_ROCM_ML5_OVERLAP_64: '0'
+      VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+      VLLM_ROCM_ML5_SUM_NORM: '0'
+      VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: 'off'
+      VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+      VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: '0'
+      VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: '0'
+      VLLM_ROCM_ML5_W1_ACT: '0'
+      VLLM_ROCM_ML5_WINDOW_CONV: 'off'
+  tp1-c16:
+    config: profiles/c16-dynamic.yaml
+    tp: 1
+    concurrency: 16
+    input_tokens: 1024
+    output_tokens: 512
+    prompts: 64
+    seed: 16042
+    mtp: 3
+    env:
+      TORCHINDUCTOR_DETERMINISTIC: null
+      VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+      VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '1'
+      VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '1'
+      VLLM_ROCM_GFX950_LARGE_AR: '0'
+      VLLM_ROCM_ML5_BF16_M128: '1'
+      VLLM_ROCM_ML5_GDP_CONV_WINDOW: '1'
+      VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '1'
+      VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+      VLLM_ROCM_ML5_OVERLAP_128: '1'
+      VLLM_ROCM_ML5_OVERLAP_64: '1'
+      VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+      VLLM_ROCM_ML5_SUM_NORM: '1'
+      VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: 'off'
+      VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+      VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: '0'
+      VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: '0'
+      VLLM_ROCM_ML5_W1_ACT: '1'
+      VLLM_ROCM_ML5_WINDOW_CONV: flydsl
+  tp1-c64:
+    config: profiles/c64-dynamic.yaml
+    tp: 1
+    concurrency: 64
+    input_tokens: 1024
+    output_tokens: 512
+    prompts: 256
+    seed: 64042
+    mtp: 1
+    env:
+      TORCHINDUCTOR_DETERMINISTIC: null
+      VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+      VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '1'
+      VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '1'
+      VLLM_ROCM_GFX950_LARGE_AR: '0'
+      VLLM_ROCM_ML5_BF16_M128: '1'
+      VLLM_ROCM_ML5_GDP_CONV_WINDOW: '1'
+      VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '1'
+      VLLM_ROCM_ML5_MTP1_WARMUP_64: '1'
+      VLLM_ROCM_ML5_OVERLAP_128: '1'
+      VLLM_ROCM_ML5_OVERLAP_64: '1'
+      VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+      VLLM_ROCM_ML5_SUM_NORM: '1'
+      VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: 'off'
+      VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+      VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: '0'
+      VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: '0'
+      VLLM_ROCM_ML5_W1_ACT: '1'
+      VLLM_ROCM_ML5_WINDOW_CONV: flydsl
+  tp1-8k:
+    config: profiles/tp1-8k.yaml
+    tp: 1
+    concurrency: 1
+    input_tokens: 8192
+    output_tokens: 1024
+    prompts: 10
+    seed: 1042
+    mtp: 3
+    env:
+      TORCHINDUCTOR_DETERMINISTIC: null
+      VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+      VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '1'
+      VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '1'
+      VLLM_ROCM_GFX950_LARGE_AR: '0'
+      VLLM_ROCM_ML5_BF16_M128: '0'
+      VLLM_ROCM_ML5_GDP_CONV_WINDOW: '0'
+      VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: '1'
+      VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: '1'
+      VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '1'
+      VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+      VLLM_ROCM_ML5_OVERLAP_128: '0'
+      VLLM_ROCM_ML5_OVERLAP_64: '0'
+      VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+      VLLM_ROCM_ML5_SUM_NORM: '0'
+      VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: all
+      VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+      VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: '0'
+      VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: '0'
+      VLLM_ROCM_ML5_W1_ACT: '0'
+      VLLM_ROCM_ML5_WINDOW_CONV: 'off'
+  tp2-8k:
+    config: profiles/tp2-8k.yaml
+    tp: 2
+    concurrency: 1
+    input_tokens: 8192
+    output_tokens: 1024
+    prompts: 10
+    seed: 1042
+    mtp: 3
+    env:
+      TORCHINDUCTOR_DETERMINISTIC: '1'
+      VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '1'
+      VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '0'
+      VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '0'
+      VLLM_ROCM_GFX950_LARGE_AR: '1'
+      VLLM_ROCM_ML5_BF16_M128: '0'
+      VLLM_ROCM_ML5_GDP_CONV_WINDOW: '0'
+      VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: '0'
+      VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '1'
+      VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+      VLLM_ROCM_ML5_OVERLAP_128: '0'
+      VLLM_ROCM_ML5_OVERLAP_64: '0'
+      VLLM_ROCM_ML5_PREFILL_OVERLAP: '1'
+      VLLM_ROCM_ML5_SUM_NORM: '0'
+      VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: 'off'
+      VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+      VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: '1'
+      VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: '1'
+      VLLM_ROCM_ML5_W1_ACT: '0'
+      VLLM_ROCM_ML5_WINDOW_CONV: 'off'
+sha256:
+  benchmarks/kernels/nemochonk_gfx950_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv: 49e55011ff4694a4544ffcdcc1f24deb4fb3bb9f56f86e880b8e616c356ffebf
+  profiles/c16-dynamic.yaml: 315f427902590ff390660e26c48bb1f02c19ac3c6eb8ec835fb1d74ce03a2326
+  profiles/c64-dynamic.yaml: fc9abb1d0cb5bedd2efeea357039959f89dd2a257f90da95e7dba89e5f8584a7
+  profiles/c8-pf6.yaml: ae100d7a63d22527a439ddf564fc89af83eb11846a28bf67ea6daa25796e387e
+  profiles/gfx950-tp1-8k.env: f88bc76f7aa984fe36c95c650fe1299d32f465104a1a4497804ebf8df30e40c9
+  profiles/gfx950-tp1-candidate.env: aeecf9b8d54d8786777cfd95e2c29f7f90c2dda265500a8e83551c8bbe8cc40f
+  profiles/gfx950-tp1-patch-b.env: eb3561e17b74c2181b16794c06bbb5b5fecb00bc63eb5add660d0eab1535b3f8
+  profiles/gfx950-tp2-8k-det.env: 241f9d269b03119169f8c84213728b26f9d96e77a0dddc3e4863acca3cd8d9fc
+  profiles/locked-plain.env: d5aa266385069bfc0a4010d33d74a36fe5c8c77efbd960d3f6368621efdca14a
+  profiles/pf6/gfx950-tp1-c8.env: f88bc76f7aa984fe36c95c650fe1299d32f465104a1a4497804ebf8df30e40c9
+  profiles/released.yaml: cd9764d9c1bc6ea082f02a23377a51453d9c2badb5beb939b8543199ff43c0ff
+  profiles/tp1-8k.yaml: aacc87b854c84cb2ddf7c5a12a868c1c788681b52eb39bf1154d9a771e21c6b0
+  profiles/tp1.env.in: c9f6e2c9a3c72a03064beb829a0a415ea41d722f97b1f4fbbd1ac49bd8a70efd
+  profiles/tp2-8k.yaml: b2bb13fedf21b1b7f29f976970eb89d89c63eb47c8652311a8d3effb1de07d17
+  profiles/tp2.env.in: a87616587633922bfee1d1ce8e2688e07cd309f0efb7a2d43761e57a215f4d3a
+  profiles/winner.env: 09342ec83382b8a6bd854bacff6c64bde1907709600262c38969ae19d8d0bd43
+  vllm/envs.py: 715f27c5a158f15380aa7c986b127aaebbe7cdbd5ebc2d8b2fa7c3bc55ae6cdf
+  vllm/model_executor/layers/vocab_parallel_embedding.py: fdf3e29ed4f705bef274377dc55c03ff39f8af269d053e25c7178e59e0f5dcd2
+  vllm/models/mistral/mistral_large5/amd/flydsl_exact_bf16.py: e953b2532ba2f548ddf0b609a13fd00ddad9c19918aeb0e3c112bd93219ed8c3
+  vllm/models/mistral/mistral_large5/amd/gdp.py: 32508b83e590e0915320edc30c28c091bc9a6799c0689f8e84c3e380c8ebc1fe
+  vllm/models/mistral/mistral_large5/amd/gfx950_experts_fragment.py: 460ac7a5c757134b4b0d4b5617de6f7cc2afa23aaaac939381f383a6f8f31343
+  vllm/models/mistral/mistral_large5/amd/gfx950_gdp_conv_window.py: c337d5be98e84fb23232089ca385e6ae7d1e8baed9464866faa2398f966d5bea
+  vllm/models/mistral/mistral_large5/amd/gfx950_gdp_fused.py: 3ae7fd2c426dc5c67a23ed2d079426e1dc212ee81685185f738ce990769cf770
+  vllm/models/mistral/mistral_large5/amd/gfx950_mx8_act.py: 7814ae6e58d89c15394ba8c69c6b705149546f9c6d1ee96fdd17fff0900a46ea
+  vllm/models/mistral/mistral_large5/amd/gfx950_mx8_act_bmm.py: dc4340fbb8c8bcfb702693a814ec7327b1afdd4dfe26a298e01d3571cb54eee8
+  vllm/models/mistral/mistral_large5/amd/gfx950_sum_norm.py: 1fe555cf41adae1eafff5ac340d1d30c31adb823c93d0523cc637c60567524ba
+  vllm/models/mistral/mistral_large5/amd/gfx950_tp1_gdp_expert_overlap.py: 340b6d9c43620b8642f5487a7ce329241522f20f3bbcccbb6be8b45cf8a638c7
+  vllm/models/mistral/mistral_large5/amd/gfx950_tp1_prefill_fork.py: 3b87f064cbb715f1bb2ad6f9492e309d534e773bff57020a6c5123097d424d81
+  vllm/models/mistral/mistral_large5/amd/gfx950_tp2_overlap.py: 05ed6ab786ab514beb87d8fcdeda1561e9c3d3cc82971d702a64687e8ef85d4f
+  vllm/models/mistral/mistral_large5/amd/gfx950_window_conv.py: 43d909df941117ca91300136409b152e32ea7785b686da6bd7a9f994e4f3e576
+  vllm/models/mistral/mistral_large5/amd/gfx950_window_conv_fly.py: 089ebd7370a7c8f0e730d6da998c158133d6ffa78a0106b44241800b483729ef
+  vllm/models/mistral/mistral_large5/amd/inductor_pins.py: 815d3ab31304b57ace1bfacb9f37fd97f9e3d7ba605b074f8bf56ffccbbbe02b
+  vllm/models/mistral/mistral_large5/amd/mlp.py: 6afc9240fd1b29f5ac89b7c12e9bbfca9ae6b9cda6c62cdfcfdc1034e6b81655
+  vllm/models/mistral/mistral_large5/amd/model.py: 8de561a4de657889d7d34797d7c0594ea3c1bad1f22340b8fba88d5baa0b6308
+  vllm/models/mistral/mistral_large5/amd/moe.py: e43177267f41ee4be5be56ed39c1c2de0d2a2a0941b6c94760940c28dc78349f
+  vllm/models/mistral/mistral_large5/amd/wide_residual.py: fab1b349210e61aa81211bf8eb7c6219a14eecb81d5fb2e0c916b49bab1b662e
+  vllm/v1/core/sched/bounded_admission.py: 040d190b7b728eca50d587fb799306333437cb77158cb456a3f9872082d838b7
+  tools/mi_rc2.py: ab6480aa3ee146d55804e3ea301980a0854218e511ef8b4a7c8732b6fc948b34

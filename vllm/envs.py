@@ -180,23 +180,63 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX950_GDP_PREFILL: bool = False
+    VLLM_ROCM_ML5_SHORT_PROMPT_FIX: bool = False
+    VLLM_ROCM_ML5_SHORT_GDP_PREFILL: bool = False
+    VLLM_ROCM_ML5_PREFILL_GRAPH_1K: bool = False
+    VLLM_ROCM_ML5_PREFILL_GRAPH_4K: bool = False
+    VLLM_ROCM_ML5_PROMPT_STEPS: bool = False
+    VLLM_ROCM_ML5_SPLIT_ENCODE: bool = False
+    VLLM_ROCM_ML5_HOST_GDP_TABLES: bool = False
+    VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT: bool = False
+    VLLM_ROCM_ML5_GFX950_GDP_SCAN_HELPERS: bool = False
     VLLM_ROCM_ML5_TP1_H24_PIPELINE: bool = False
+    VLLM_ROCM_ML5_TP1_PREFILL_FORK: str = "off"
+    VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS: bool = False
+    VLLM_ROCM_ML5_GFX950_EXPERT_STREAM: bool = False
     VLLM_ROCM_GFX950_LARGE_AR: bool = False
     VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: bool = False
     VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: str | None = None
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
     VLLM_MISTRAL_MTP_SUFFIX_ASSIST: bool = False
+    VLLM_MISTRAL_MTP_SUFFIX_CONSENSUS: bool = False
     VLLM_MISTRAL_GFX950_MOE_PREFILL: Literal["off", "flydsl"] = "off"
     VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: bool = False
     VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: bool = False
     VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: bool = False
+    VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS: bool = False
+    VLLM_ROCM_ML5_OP7_SUM_NORM: str = "off"
     VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: bool = False
     VLLM_ROCM_ML5_MTP1_WARMUP_64: bool = False
     VLLM_ROCM_ML5_OVERLAP_64: bool = False
     VLLM_ROCM_ML5_OVERLAP_128: bool = False
+    VLLM_ROCM_ML5_W1_ACT: bool = False
+    VLLM_ROCM_ML5_SUM_NORM: bool = False
+    VLLM_ROCM_ML5_GDP_CONV_WINDOW: bool = False
+    VLLM_ROCM_ML5_WINDOW_CONV: str = "off"
+    VLLM_ROCM_ML5_WRN_FAST: str = "off"
+    VLLM_ROCM_ML5_BF16_M128: bool = False
+    VLLM_ROCM_ML5_DENSE_PREFETCH: bool = False
+    VLLM_ROCM_ML5_ROUTE_GLUE: Literal["off", "triton", "flydsl"] = "off"
+    VLLM_ROCM_ML5_ROUTE_SMALL: bool = False
+    VLLM_ROCM_ML5_TOKEN_MQA: str = "off"
     VLLM_ROCM_ML5_TP1_ROUTE_UP: bool = False
+    VLLM_ROCM_ML5_GFX950_CERTIFIED_HEAD: Literal["off", "flydsl", "triton"] = "off"
+    VLLM_ROCM_ML5_DRAFT_SHORTLIST: bool = False
+    VLLM_ROCM_ML5_MI_REGION_ATTN: bool = False
+    VLLM_ROCM_ML5_MI_W2_SKIP: bool = False
+    VLLM_ROCM_ML5_INDEX_TOPK: bool = False
+    VLLM_ROCM_ML5_MQA_AHEAD: bool = False
+    VLLM_ROCM_ML5_TP2_SHARED_OVERLAP: bool = False
+    VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP: bool = False
+    VLLM_ROCM_ML5_TP2_ASSIST: bool = False
+    VLLM_ROCM_ML5_TP2_EMBED: Literal["off", "flydsl", "triton"] = "off"
+    VLLM_ROCM_ML5_C1_WINDOW: bool = False
+    VLLM_ROCM_ML5_ZERO_RESIDUAL: bool = False
+    VLLM_ROCM_ML5_TP1_PREFILL_WARMUP: bool = False
+    VLLM_ROCM_ML5_TP2_PREFILL_WARMUP: bool = False
     VLLM_ROCM_ML5_PREFILL_OVERLAP: bool = False
+    VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP: Literal["off", "gdp", "all", "early"] = "off"
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
     VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
@@ -1551,6 +1591,61 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_ML5_GFX950_GDP_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX950_GDP_PREFILL", "0").lower() in ("true", "1")
     ),
+    # Take the fused gfx950 GDP prefill below 256 prompt tokens too. Requires
+    # VLLM_ROCM_ML5_GFX950_GDP_PREFILL. Outputs do not change.
+    "VLLM_ROCM_ML5_SHORT_PROMPT_FIX": lambda: (
+        os.getenv("VLLM_ROCM_ML5_SHORT_PROMPT_FIX", "0").lower() in ("true", "1")
+        or os.getenv("VLLM_ROCM_ML5_SHORT_GDP_PREFILL", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_SHORT_GDP_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_SHORT_GDP_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Capture a 1024-row prefill graph on gfx950 TP1 for prompts of 1009 to 1024
+    # tokens, where padding keeps every kernel. Outputs do not change.
+    "VLLM_ROCM_ML5_PREFILL_GRAPH_1K": lambda: (
+        os.getenv("VLLM_ROCM_ML5_PREFILL_GRAPH_1K", "0").lower() in ("true", "1")
+    ),
+    # Also capture 2048, 3072 and 4096 rows, for steps with exactly that many prompt
+    # tokens and no decode rows.
+    "VLLM_ROCM_ML5_PREFILL_GRAPH_4K": lambda: (
+        os.getenv("VLLM_ROCM_ML5_PREFILL_GRAPH_4K", "0").lower() in ("true", "1")
+    ),
+    # With BoundedAdmissionScheduler, hold running decodes for one step when the
+    # waiting prompts alone fill one of the prefill graphs above.
+    "VLLM_ROCM_ML5_PROMPT_STEPS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_PROMPT_STEPS", "0").lower() in ("true", "1")
+    ),
+    # Share the activations of the gfx950 prefill experts through LDS.
+    "VLLM_ROCM_ML5_GFX950_EXPERT_STREAM": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX950_EXPERT_STREAM", "0").lower() in ("true", "1")
+    ),
+    # Encode long Tekken prompts on several threads. Token IDs do not change.
+    "VLLM_ROCM_ML5_SPLIT_ENCODE": lambda: (
+        os.getenv("VLLM_ROCM_ML5_SPLIT_ENCODE", "0").lower() in ("true", "1")
+    ),
+    # Build the chunk tables of GDP prefills on the host, without waiting for the
+    # GPU, and leave out prefill metadata that no GDP kernel reads. The kernels
+    # get the same tables.
+    "VLLM_ROCM_ML5_HOST_GDP_TABLES": lambda: (
+        os.getenv("VLLM_ROCM_ML5_HOST_GDP_TABLES", "0").lower() in ("true", "1")
+    ),
+    # Store gfx950 MXFP4 prefill expert activations in MFMA-fragment order.
+    "VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX950_EXPERT_FRAGMENTS", "0").lower() in ("true", "1")
+    ),
+    # Start gfx950 TP1 routed experts beside the GDP scan on 4K-16K prefills.
+    "VLLM_ROCM_ML5_TP1_PREFILL_FORK": env_with_choices(
+        "VLLM_ROCM_ML5_TP1_PREFILL_FORK", "off", ["off", "prep", "scan"]
+    ),
+    # Pass gfx950 GDP prefill chunks to the scan in MFMA fragment order.
+    "VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT", "0").lower() in ("true", "1")
+    ),
+    # Prefetch a single sequence's chunks into L2 from idle CUs during the scan.
+    # Needs VLLM_ROCM_ML5_GFX950_GDP_FRAGMENT.
+    "VLLM_ROCM_ML5_GFX950_GDP_SCAN_HELPERS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX950_GDP_SCAN_HELPERS", "0").lower() in ("true", "1")
+    ),
     # Overlap gfx950 GDP preparation and scan in stripes for one 8K TP1 prefill.
     "VLLM_ROCM_ML5_TP1_H24_PIPELINE": lambda: (
         os.getenv("VLLM_ROCM_ML5_TP1_H24_PIPELINE", "0").lower() in ("true", "1")
@@ -1597,6 +1692,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MISTRAL_MTP_SUFFIX_ASSIST": lambda: (
         os.getenv("VLLM_MISTRAL_MTP_SUFFIX_ASSIST", "0").lower() in ("true", "1")
     ),
+    # Optional greedy suffix consensus for ML5 MTP3 on gfx950: two earlier
+    # suffix copies that agree replace all drafts.
+    "VLLM_MISTRAL_MTP_SUFFIX_CONSENSUS": lambda: (
+        os.getenv("VLLM_MISTRAL_MTP_SUFFIX_CONSENSUS", "0").lower() in ("true", "1")
+    ),
     # Optional bit-exact gfx950 ML5 MXFP4 prefill path (M > 160 only).
     "VLLM_MISTRAL_GFX950_MOE_PREFILL": env_with_choices(
         "VLLM_MISTRAL_GFX950_MOE_PREFILL", "off", ["off", "flydsl"]
@@ -1609,6 +1709,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS": lambda: (
         os.getenv("VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS", "0").lower() in ("true", "1")
+    ),
+    # Launch fixed configs for runtime-benchmarked ML5 Inductor reductions.
+    "VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS", "0").lower() in ("true", "1")
+    ),
+    # Compatibility selector for the TP1 SUM_NORM fusion.
+    "VLLM_ROCM_ML5_OP7_SUM_NORM": env_with_choices(
+        "VLLM_ROCM_ML5_OP7_SUM_NORM", "off", ["off", "fly"]
     ),
     # Warm gfx950 TP1 indexer gathers on the final MTP2 KV cache.
     "VLLM_ROCM_ML5_MTP2_GATHER_WARMUP": lambda: (
@@ -1626,13 +1734,124 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_ML5_OVERLAP_128": lambda: (
         os.getenv("VLLM_ROCM_ML5_OVERLAP_128", "0").lower() in ("true", "1")
     ),
+    "VLLM_ROCM_ML5_W1_ACT": lambda: (
+        os.getenv("VLLM_ROCM_ML5_W1_ACT", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_SUM_NORM": lambda: (
+        os.getenv("VLLM_ROCM_ML5_SUM_NORM", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_GDP_CONV_WINDOW": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GDP_CONV_WINDOW", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_WINDOW_CONV": env_with_choices(
+        "VLLM_ROCM_ML5_WINDOW_CONV",
+        os.getenv("NC48_ML5_WINDOW_CONV", "off"),
+        ["off", "flydsl", "triton"],
+    ),
+    # Wide residual reads that repeat the attention write instead of storing FP32.
+    "VLLM_ROCM_ML5_WRN_FAST": env_with_choices(
+        "VLLM_ROCM_ML5_WRN_FAST", "off", ["off", "flydsl"]
+    ),
+    # FlyDSL GDP input and latent up projections for 72 to 128 rows on gfx950.
+    "VLLM_ROCM_ML5_BF16_M128": lambda: (
+        os.getenv("VLLM_ROCM_ML5_BF16_M128", "0").lower() in ("true", "1")
+    ),
+    # Prefetching FlyDSL dense GEMMs for 33 to 128 rows on gfx950.
+    "VLLM_ROCM_ML5_DENSE_PREFETCH": lambda: (
+        os.getenv("VLLM_ROCM_ML5_DENSE_PREFETCH", "0").lower() in ("true", "1")
+    ),
+    # One launch for the gfx950 MoE router and latent down projection at 40 to
+    # 128 rows.
+    "VLLM_ROCM_ML5_ROUTE_GLUE": env_with_choices(
+        "VLLM_ROCM_ML5_ROUTE_GLUE", "off", ["off", "triton", "flydsl"]
+    ),
+    # Two launches for the gfx950 MoE router, latent down projection, top-10 selection
+    # and expert preparation of up to four rows.
+    "VLLM_ROCM_ML5_ROUTE_SMALL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_ROUTE_SMALL", "0").lower() in ("true", "1")
+    ),
+    # Fused index remap, attention and split merge of gfx950 TP1 sparse MQA decode.
+    "VLLM_ROCM_ML5_TOKEN_MQA": env_with_choices(
+        "VLLM_ROCM_ML5_TOKEN_MQA", "off", ["off", "flydsl"]
+    ),
     # Run the gfx950 TP1 MTP3 routed norm and up projection on the MoE side stream.
     "VLLM_ROCM_ML5_TP1_ROUTE_UP": lambda: (
         os.getenv("VLLM_ROCM_ML5_TP1_ROUTE_UP", "0").lower() in ("true", "1")
     ),
+    # Greedy target head for up to four rows on gfx950 TP1: an INT4 proxy drops rows
+    # that provably lose, the rest get their released scores (434 MiB extra).
+    "VLLM_ROCM_ML5_GFX950_CERTIFIED_HEAD": env_with_choices(
+        "VLLM_ROCM_ML5_GFX950_CERTIFIED_HEAD", "off", ["off", "flydsl", "triton"]
+    ),
+    # Pick greedy MTP drafts at one row on gfx950 TP1 from a two-bit shortlist of the
+    # full FP8 draft head, built at load, about 98 MiB. Outputs do not change.
+    "VLLM_ROCM_ML5_DRAFT_SHORTLIST": lambda: (
+        os.getenv("VLLM_ROCM_ML5_DRAFT_SHORTLIST", "0").lower() in ("true", "1")
+    ),
+    # Bundle the gfx950 sparse attention projections, index and cache writes
+    # of small decode batches. Requires VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS.
+    "VLLM_ROCM_ML5_MI_REGION_ATTN": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MI_REGION_ATTN", "0").lower() in ("true", "1")
+    ),
+    # Do not read the routed W2 rows ReLU squared zeroes in gfx950 TP1 decode batches
+    # of 2 to 160 rows. Keeps a second copy of the W2 codes (0.8 GB per layer).
+    "VLLM_ROCM_ML5_MI_W2_SKIP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MI_W2_SKIP", "0").lower() in ("true", "1")
+    ),
+    # Select the indexer's top 2048 keys by threshold instead of a radix sort.
+    # Requires VLLM_ROCM_ML5_MI_REGION_ATTN.
+    "VLLM_ROCM_ML5_INDEX_TOPK": lambda: (
+        os.getenv("VLLM_ROCM_ML5_INDEX_TOPK", "0").lower() in ("true", "1")
+    ),
+    # Issue every BF16 sparse MQA load of a small gfx950 decode batch ahead of the
+    # first score, and map the indices in the same launch.
+    "VLLM_ROCM_ML5_MQA_AHEAD": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MQA_AHEAD", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_TP2_SHARED_OVERLAP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP2_SHARED_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP2_DRAFT_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    # Let the gfx950 certified head, draft shortlist and suffix consensus, each under
+    # its own switch, run at TP2 beside the TP2 overlap.
+    "VLLM_ROCM_ML5_TP2_ASSIST": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP2_ASSIST", "0").lower() in ("true", "1")
+    ),
+    # Embed tokens on gfx950 TP2 from a copy of the whole table (1.5 GiB per rank),
+    # without the masks and the all-reduce.
+    "VLLM_ROCM_ML5_TP2_EMBED": env_with_choices(
+        "VLLM_ROCM_ML5_TP2_EMBED", "off", ["off", "flydsl", "triton"]
+    ),
+    # Stage a gfx950 MTP3 window of one decoding request with one launch, and run its
+    # second and third draft pass in one CUDA graph.
+    "VLLM_ROCM_ML5_C1_WINDOW": lambda: (
+        os.getenv("VLLM_ROCM_ML5_C1_WINDOW", "0").lower() in ("true", "1")
+    ),
+    # Leave the zero fills before fused all-reduce norms out of gfx950 CUDA graphs.
+    # Needs VLLM_ROCM_ML5_PIN_INDUCTOR_CONFIGS.
+    "VLLM_ROCM_ML5_ZERO_RESIDUAL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_ZERO_RESIDUAL", "0").lower() in ("true", "1")
+    ),
+    # Compile every gfx950 TP2 MTP3 prefill kernel, up to the token budget, before
+    # the server is ready.
+    "VLLM_ROCM_ML5_TP1_PREFILL_WARMUP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP1_PREFILL_WARMUP", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_TP2_PREFILL_WARMUP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP2_PREFILL_WARMUP", "0").lower() in ("true", "1")
+    ),
     # Overlap gfx950 TP2 large shared-expert AR with local routed experts on prefill.
     "VLLM_ROCM_ML5_PREFILL_OVERLAP": lambda: (
         os.getenv("VLLM_ROCM_ML5_PREFILL_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    # Overlap gfx950 TP1 long-prefill routed experts with GDP (gdp) or all mixers.
+    # early also starts them before the indexer of a sparse MQA layer.
+    "VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP": env_with_choices(
+        "VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP",
+        "off",
+        ["off", "gdp", "all", "early"],
     ),
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (

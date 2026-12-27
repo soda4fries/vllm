@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -314,8 +315,15 @@ class CudaGraphManager:
             return
 
         compilation_config = self.compilation_config
+        prefill_sizes = compilation_config.prefill_cudagraph_capture_token_sizes or []
+        # Extra prefill graphs, each with the shortest batch it may serve.
+        shortest: dict[int, int] = {}
+        if envs.VLLM_ROCM_ML5_PREFILL_GRAPH_1K or envs.VLLM_ROCM_ML5_PREFILL_GRAPH_4K:
+            from vllm.models.mistral.mistral_large5.amd import gfx950_prompt_graph
+
+            shortest = gfx950_prompt_graph.sizes(self.vllm_config)
         prefill_sizes = sorted(
-            compilation_config.prefill_cudagraph_capture_token_sizes or []
+            {*prefill_sizes, *shortest} if shortest else prefill_sizes
         )
         # A batch never holds more than max_num_reqs * max_model_len tokens.
         max_num_tokens = self.max_num_reqs * self.vllm_config.model_config.max_model_len
@@ -445,7 +453,8 @@ class CudaGraphManager:
                 current_range_start = 0
                 for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
                     matching = list(group)
-                    for i in range(current_range_start, num_tokens + 1):
+                    first = max(current_range_start, shortest.get(num_tokens, 0))
+                    for i in range(first, num_tokens + 1):
                         key = (i, num_active_loras)
                         self._candidates.setdefault(key, []).extend(matching)
                     current_range_start = num_tokens + 1

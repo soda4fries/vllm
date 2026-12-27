@@ -3,10 +3,12 @@
 """Mistral Large 5's non-gated dense and shared feed-forward layers on ROCm."""
 
 import math
+import os
 
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     _FP8_MAX,
     _TINY,
@@ -22,6 +24,19 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
+
+# Select one W1 epilogue before capture. Prefer the combined W1_ACT switch.
+_W1_ACT = GFX950 and envs.VLLM_ROCM_ML5_W1_ACT
+_OP2_UP = os.getenv("NC48_OP2_MX8_UP", "off")
+_MX8_UP = os.getenv("NC48_ML5_MX8_UP", "off")
+if _W1_ACT:
+    from . import gfx950_mx8_act
+elif GFX950 and _OP2_UP in ("triton", "flydsl"):
+    from .gfx950_op2_up import op2_up as fused_up
+
+    _MX8_UP = _OP2_UP
+elif GFX950 and _MX8_UP in ("triton", "flydsl"):
+    from .gfx950_mx8_dispatch import fused_up
 
 
 @triton.jit
@@ -103,6 +118,14 @@ class ClampedReLU2FeedForward(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
+        if _W1_ACT:
+            fused = gfx950_mx8_act.fused_up(self, hidden_states)
+            if fused is not None:
+                return self.w2(fused)[0]
+        elif GFX950 and _MX8_UP in ("triton", "flydsl"):
+            q = fused_up(self, hidden_states, _MX8_UP)
+            if q is not None:
+                return self.w2(q)[0]
         x, _ = self.w1(hidden_states)
         activation: torch.Tensor | QuantizedActivation
         if (

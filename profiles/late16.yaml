@@ -1,0 +1,43 @@
+served-model-name: nemochonk
+tokenizer-mode: mistral
+config-format: mistral
+load-format: mistral
+safetensors-load-strategy: lazy
+reasoning-parser: mistral
+tool-call-parser: mistral
+enable-auto-tool-choice: true
+tensor-parallel-size: 1
+kv-cache-dtype: fp8_ds_mla
+max-model-len: 131072
+enable-prefix-caching: false
+max-logprobs: 0
+speculative-config:
+  method: mtp
+  num_speculative_tokens: 3
+  draft_lm_head_quantization: fp8
+quantization-config:
+  targets:
+    language_model.model.layers.1[6-9].self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.2[0-9].self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.3[0-9].self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.lm_head:
+      weight: mxfp8
+      activation: null
+additional-config:
+  ml5_dense:
+    tier: dense_mxfp8
+    gpu: gfx950
+    packed: late16
+compilation-config:
+  prefill_cudagraph_capture_token_sizes:
+  - 1
+  - 4
+  - 512
+  decode_cudagraph_capture_request_sizes:
+  - 1

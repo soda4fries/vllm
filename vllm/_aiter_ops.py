@@ -1357,6 +1357,14 @@ def _rocm_aiter_gemm_a8w8_blockscale_bpreshuffle_impl(
     Bs: torch.Tensor,
     output_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
+    if envs.VLLM_ROCM_ML5_DENSE_PREFETCH and output_dtype == torch.bfloat16:
+        from vllm.models.mistral.mistral_large5.amd.gfx950_dense_prefetch import (
+            try_mxfp8,
+        )
+
+        if (out := try_mxfp8(A, B, As, Bs)) is not None:
+            return out
+
     from aiter import gemm_a8w8_blockscale_bpreshuffle
 
     # B preshuffled (shuffle_weight (16,16)); As column-major group scale.
@@ -1480,6 +1488,10 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
     assert aiter_ar is not None, "aiter allreduce must be initialized"
     ca = aiter_ar.aiter_ca
     use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
+    if envs.VLLM_ROCM_ML5_ZERO_RESIDUAL:
+        from vllm.models.mistral.mistral_large5.amd import gfx950_zero_residual
+
+        residual = gfx950_zero_residual.shared(residual)
 
     if not use_1stage:
         if (

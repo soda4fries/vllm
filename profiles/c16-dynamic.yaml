@@ -1,0 +1,31 @@
+served-model-name: nemochonk
+tokenizer-mode: mistral
+config-format: mistral
+load-format: mistral
+safetensors-load-strategy: lazy
+reasoning-parser: mistral
+tool-call-parser: mistral
+enable-auto-tool-choice: true
+tensor-parallel-size: 1
+kv-cache-dtype: fp8_ds_mla
+max-model-len: 131072
+enable-prefix-caching: false
+max-logprobs: 0
+speculative-config:
+  method: mtp
+  num_speculative_tokens: 3
+  draft_lm_head_quantization: fp8
+kv-cache-memory-bytes: 206158430208
+max-num-batched-tokens: 16384
+compilation-config:
+  prefill_cudagraph_capture_token_sizes:
+  - 1
+  - 512
+  decode_cudagraph_capture_request_sizes:
+  - 1
+  - 2
+  - 4
+  - 8
+  - 12
+  - 16
+scheduler-cls: vllm.v1.core.sched.bounded_admission.BoundedAdmissionScheduler

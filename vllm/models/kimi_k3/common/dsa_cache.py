@@ -3,11 +3,13 @@
 """Kimi-K3.1 DSA indexer cache, shared by the NVIDIA and ROCm stacks."""
 
 import math
+import os
 from dataclasses import dataclass, fields, replace
 from typing import Self
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.sparse_attn_indexer import MXFP4_BLOCK_SIZE
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
@@ -124,6 +126,29 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 self.cp_kv_cache_interleave_size,
             )
         return metadata
+
+    def update_draft_decode_metadata(
+        self, metadata: DeepseekV32IndexerMetadata
+    ) -> None:
+        super().update_draft_decode_metadata(metadata)
+        # Both opt-in ML5 graph paths reuse this builder's private packed
+        # slots. Other clients keep the inherited update unchanged.
+        if os.getenv("NC_A7_PIPE") != "1" and not envs.VLLM_ROCM_ML5_C1_WINDOW:
+            return
+        n = metadata.num_decode_tokens
+        if n == 0:
+            return
+        assert metadata.block_table is not None
+        get_compressed_slot_mapping(
+            n,
+            self.arange_buffer[:n],
+            self.arange_buffer[: n + 1],
+            metadata.seq_lens,
+            metadata.block_table,
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=metadata.slot_mapping,
+        )
 
 
 class KimiK3IndexerBackend(DeepseekV32IndexerBackend):

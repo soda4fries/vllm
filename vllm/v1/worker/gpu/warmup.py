@@ -260,9 +260,10 @@ def run_mixed_prefill_decode_warmup(
     hold a token each and the rest of the tokens fill the first ones; the step
     is skipped unless that is more requests than num_tokens splits into. If
     prefill_only_fallback, the prefills run alone when request slots rather
-    than tokens limit them, including on a runner limited to one request.
+    than tokens limit them, including on a runner limited to one request, and
+    when num_decode_reqs is 0.
     """
-    with_decode = model_runner.max_num_reqs > num_decode_reqs
+    with_decode = 0 < num_decode_reqs < model_runner.max_num_reqs
     if model_runner.is_pooling_model or not (with_decode or prefill_only_fallback):
         return False
 
@@ -484,14 +485,16 @@ def run_context_prefill_warmup(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     num_context_tokens: int,
+    query_len: int | None = None,
 ) -> bool:
     """Run a prefill step over about `num_context_tokens` of cached context.
 
     MLA up-projects a prefix cache hit's context chunk by chunk, a transient
     that no step starting from an empty prefix reaches. The queries are kept
-    short: the full-budget step already measured theirs.
+    short by default: the full-budget step already measured theirs.
     """
-    query_len = model_runner.decode_query_len + 1
+    if query_len is None:
+        query_len = model_runner.decode_query_len + 1
     # Leave room for a sampled token after the prompt; and no request needs
     # more context than the step does.
     context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
@@ -732,6 +735,66 @@ def _prepare_mistral_indexer_warmup(model_runner: GPUModelRunner) -> None:
                 return
 
 
+def _warmup_short_prompt_index(model_runner: GPUModelRunner) -> None:
+    """Compile the index kernels that only prompts of a few tokens reach.
+
+    The paged scorer specializes on 1024 // rows. Running requests alone add whole
+    MTP windows, but a prompt no longer than a window joins them with its own length.
+    The prefill chunk metadata has its own variant for a single query token.
+    """
+    from vllm.models.mistral.mistral_large5.amd.indexer import (
+        MistralIndexerCache,
+        MistralLarge5Indexer,
+    )
+    from vllm.v1.attention.backends.mla.indexer import (
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+    )
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        FP8_DTYPE,
+        rocm_fp8_paged_mqa_logits_triton,
+    )
+
+    modules = model_runner.get_model().modules()
+    indexer = next(
+        (m for m in modules if isinstance(m, MistralLarge5Indexer) and m.is_fp8), None
+    )
+    layers = model_runner.compilation_config.static_forward_context
+    builder = next(
+        (
+            group.get_metadata_builder(0)
+            for groups in model_runner.attn_groups
+            for group in groups
+            if isinstance(layers.get(group.layer_names[0]), MistralIndexerCache)
+        ),
+        None,
+    )
+    if indexer is None or builder is None:
+        return
+    chunk_keys = _BUILD_PREFILL_CHUNK_METADATA_KERNEL.get_warmup_keys(
+        model_runner.vllm_config
+    )
+    _BUILD_PREFILL_CHUNK_METADATA_KERNEL.compile_many(
+        [key for key in chunk_keys if key.query_slice_stop == 1]
+    )
+    tables = builder.expanded_block_table_buffer
+    cache = indexer.k_cache.kv_cache.unsqueeze(-2)
+    limit = min(tables.shape[0], 1024)
+    for rows in sorted({1024 // rows: rows for rows in range(1, limit + 1)}.values()):
+        # Empty contexts: the scorer launches without reading or writing.
+        rocm_fp8_paged_mqa_logits_triton(
+            torch.zeros(
+                (rows, 1, indexer.n_heads_padded, indexer.head_dim),
+                dtype=FP8_DTYPE,
+                device=cache.device,
+            ),
+            cache,
+            torch.zeros((rows, indexer.n_heads_padded), device=cache.device),
+            builder.decode_seq_lens_buffer[:rows].zero_(),
+            tables[:rows],
+            indexer.max_model_len,
+        )
+
+
 def _warmup_mistral_mtp(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -750,12 +813,16 @@ def _warmup_mistral_mtp(
 
     parallel = config.parallel_config
     start = time.perf_counter()
+    later_steps: list[tuple[int, int]] = []
     if parallel.world_size_across_dp == 1:
+        if envs.VLLM_ROCM_ML5_SHORT_PROMPT_FIX:
+            _warmup_short_prompt_index(model_runner)
         if (
             envs.VLLM_ROCM_ML5_MTP2_GATHER_WARMUP
             and config.num_scheduled_spec_tokens == 2
         ):
             _prepare_mistral_indexer_warmup(model_runner)
+        warm_mx8 = envs.VLLM_ROCM_ML5_TP1_PREFILL_WARMUP
         # The paged indexer specializes on the unpadded verification row count.
         # Eight-token seed prompts cover sparse MQA's 16/32/64/128-row splits.
         contexts = {1: 8192, 3: 2049, 5: 2040}
@@ -778,17 +845,45 @@ def _warmup_mistral_mtp(
         # Cover both route-count alignments on either side of the 1024-row
         # expert tile switch. Each MTP3 verification adds four rows.
         batches = [(4, 512, 8), (1, 513, 8), (1, 1024, 8), (4, 1024, 8), (1, 1025, 8)]
+        warm_mx8 = envs.VLLM_ROCM_ML5_TP2_PREFILL_WARMUP
+        if warm_mx8:
+            # Full-model prompts cover long top-k and Triton alignment variants.
+            lengths = (3060, 6400, 6660, 8191, 8192, 10760, 12288, 12296, 16264)
+            batches.extend((0, length, 0) for length in lengths)
+            # Later steps of a prompt: the short top-k, then the scorer's two
+            # tiles past the token budget.
+            later_steps = [(2048, 8), (16128, 257), (16128, 2048)]
         _warmup_bf16_sparse_mqa(model_runner)
+        if envs.VLLM_ROCM_ML5_SHORT_PROMPT_FIX:
+            _warmup_short_prompt_index(model_runner)
     else:
         return
 
+    if warm_mx8:
+        from vllm.models.mistral.mistral_large5.amd.gfx950_mx8_warmup import (
+            warmup_mx8_prefill,
+        )
+
+        warmup_mx8_prefill(
+            model_runner.device, parallel.tensor_parallel_size, parallel.rank
+        )
+
     warmed = 0
+    for context, length in later_steps:
+        warmed += run_context_prefill_warmup(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            context,
+            query_len=length,
+        )
     for n, prefill, context in batches:
         warmed += run_mixed_prefill_decode_warmup(
             model_runner,
             worker_execute_model,
             worker_sample_tokens,
             prefill + n * model_runner.decode_query_len,
+            prefill_only_fallback=n == 0,
             num_decode_reqs=n,
             decode_prompt_len=context,
         )

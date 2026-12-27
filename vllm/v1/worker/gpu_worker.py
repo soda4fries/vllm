@@ -174,9 +174,11 @@ def _min_across_ranks(value: int) -> int:
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
     spec_config = vllm_config.speculative_config
-    return (
+    lanes = (
         2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
     )
+    # The last lane belongs to experts that run beside the sparse MQA indexer.
+    return lanes + int(envs.VLLM_ROCM_ML5_TP1_GDP_EXPERT_OVERLAP == "early")
 
 
 def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int | None:
