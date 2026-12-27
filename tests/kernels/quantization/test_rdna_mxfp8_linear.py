@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`RdnaMxfp8LinearKernel` on gfx1151 against `EmulationMxfp8LinearKernel`.
 
-Inputs the kernel serves by expanding the weight to BF16 must match emulation
-bit for bit: both run the same BF16 GEMM on the same BF16 weight. The FlyDSL
+Inputs that fall through to `torch.nn.functional.linear` on the expanded
+weight must match emulation bit for bit: both run the same BF16 GEMM on the
+same BF16 weight. The FlyDSL
 kernels accumulate in FP32 in their own order and round once to BF16, so they
 are compared against an FP32 product of the dequantized weight within BF16
 rounding (2**-8 relative) plus a worst-case FP32 summation error.
@@ -121,3 +122,16 @@ def test_rdna_mxfp8_expanded_matches_emulation(n, k, bias, num_tokens):
     x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
     out = _run(RdnaMxfp8LinearKernel, layer, x)
     assert torch.equal(out, _run(EmulationMxfp8LinearKernel, layer, x))
+
+
+@pytest.mark.parametrize(
+    "n,k,num_tokens",
+    [(3072, 4096, 2048), (3072, 4096, 2049), (3072, 12288, 2048), (4096, 3072, 4096)],
+)
+@torch.inference_mode()
+def test_rdna_mxfp8_prefill_gemm_matches_reference(n, k, num_tokens):
+    """Long bias-free inputs on the tuned (N, K) run the FlyDSL BF16 GEMM."""
+    torch.manual_seed(0)
+    layer = _make_layer(n, k, bias=False)
+    x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
+    _assert_close_to_fp32(_run(RdnaMxfp8LinearKernel, layer, x), x, layer)

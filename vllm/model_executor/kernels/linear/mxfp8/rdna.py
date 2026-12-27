@@ -80,7 +80,14 @@ def _rdna_mxfp8_linear(
         from .rdna_wmma import flydsl_mxfp8_wmma
 
         return flydsl_mxfp8_wmma(x, weight, scales, bias)
-    return torch.nn.functional.linear(x, _expand(weight, scales), bias)
+    expanded = _expand(weight, scales)
+    if bias is None:
+        from .rdna_bf16_prefill import flydsl_dense_bf16_gemm
+
+        out = flydsl_dense_bf16_gemm(x.reshape(-1, k), expanded)
+        if out is not None:
+            return out.view(*x.shape[:-1], n)
+    return torch.nn.functional.linear(x, expanded, bias)
 
 
 def _rdna_mxfp8_linear_fake(
