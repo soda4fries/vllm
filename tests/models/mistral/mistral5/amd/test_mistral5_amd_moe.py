@@ -519,3 +519,67 @@ def test_flydsl_activation_keeps_fp8_codes():
     for got, where in ((full, slice(None)), (identity, small)):
         assert torch.equal(codes(got[where]), codes(expected[where]))
         assert torch.equal(scale_exponent(got[where]), scale_exponent(expected[where]))
+
+
+@requires_gfx950
+@pytest.mark.parametrize("dead", [0.0, 0.7, 1.0])
+def test_flydsl_w2_skip_matches_dense_w2(nano_tp1_experts, dead):
+    """Skipping the W2 rows of zero activations leaves every bit of the output."""
+    from vllm.models.mistral.mistral5.amd.mxfp4_decode_gfx950 import (
+        fused_mxfp4_experts_decode,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
+        preshuffle_expert_weights,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_w2_skip_gfx950 import w2_to_rows
+
+    w1, s1, w2, s2 = (t.clone() for t in nano_tp1_experts)
+    # Positive inputs meet negative weights in the dead columns and positive ones in
+    # the others.
+    column = torch.rand(512, 4096, 1, device="cuda") < dead
+    w1.copy_(torch.where(column, w1 | 0x88, w1 & 0x77))
+    rows = w2_to_rows(w2)
+    shuffled = preshuffle_expert_weights(w1, s1, w2, s2)
+    for tokens in (2, 4, 32, 64, 160):
+        x = torch.rand(tokens, 768, dtype=torch.bfloat16, device="cuda")
+        ids, weights = _routes(tokens, skewed=False)
+        expected = torch.empty_like(x)
+        fused_mxfp4_experts_decode(expected, x, *shuffled, ids, weights)
+        out = torch.full_like(x, float("nan"))
+        fused_mxfp4_experts_decode(out, x, *shuffled, ids, weights, w2_rows=rows)
+        assert torch.equal(out, expected)
+
+
+@requires_gfx950
+def test_flydsl_w2_skip_barriers(monkeypatch, tmp_path):
+    """No LDS access of the W2 skip kernel may outlive two barriers."""
+    import inspect
+    import re
+
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from vllm.models.mistral.mistral5.amd import mxfp4_w2_skip_gfx950 as skip
+
+    monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
+    monkeypatch.setenv("FLYDSL_DEBUG_DUMP_ASM", "1")
+    monkeypatch.setenv("FLYDSL_DUMP_DIR", str(tmp_path))
+    launch = skip.compile_w2_skip.__wrapped__()
+    zero = {fx.Int32: fx.Int32(32), fx.Stream: fx.Stream(None)}
+    types = [p.annotation for p in inspect.signature(launch.func).parameters.values()]
+    flyc.compile(launch, *[zero.get(t, fx.Int64(0)) for t in types], compile_only=True)
+    (path,) = tmp_path.rglob("*_final_isa.s")
+    isa = path.read_text()
+    # One barrier after the tables, then one per K step on both paths.
+    assert isa.count("s_barrier") == 1 + 2 * skip.K_STEPS
+    assert re.search(r"vgpr_spill_count: +0\b", isa)
+    since, wait = 0, None
+    for line in isa.splitlines():
+        op, _, args = line.split(";")[0].strip().partition(" ")
+        if op.startswith(("ds_read", "ds_write")):
+            since, wait = since + 1, None
+        elif op == "s_waitcnt" and (count := re.search(r"lgkmcnt\((\d+)\)", args)):
+            wait = int(count[1])
+        elif op == "s_barrier":
+            assert wait is not None and wait <= since, line
+            since, wait = 0, None

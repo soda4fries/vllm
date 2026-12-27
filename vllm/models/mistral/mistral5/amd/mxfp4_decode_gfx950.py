@@ -21,11 +21,13 @@ from aiter.ops.flydsl.kernels.qkv_front_common import (
     _xmax,
     _xor_lane,
 )
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from vllm.models.mistral.mistral5.amd import mxfp4_w2_skip_gfx950
 from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
     CM_NT,
     TOPK,
@@ -37,6 +39,9 @@ from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
     _lds_ptr,
     compile_sum_top10,
 )
+
+# Scale rows per block of 16 routes, followed by the tables of `mxfp4_w2_skip_gfx950`.
+PACK_ROWS = 16 + 96
 
 
 def _round_bf16_f32(x):
@@ -76,6 +81,51 @@ def _mfma_fp8_fp4(a_vec, w_vec, acc, sa, sw, opsel_b, opsel_hi_b):
         cons += ",0"
     return llvm.inline_asm(
         Vec.make_type(4, fx.Float32), ops, asm, cons, has_side_effects=True
+    )
+
+
+def _ones(v):
+    return fx.Int32(
+        llvm.call_intrinsic(T.i32, "llvm.ctpop.i32", [fx.as_ir_value(v)], [], [])
+    )
+
+
+def _columns(codes):
+    """Bit l: some lane l of the four lane groups holds a nonzero FP8 code."""
+    mask = fx.rocdl.ballot(T.i64, ((codes & fx.Int32(0x7F)) != fx.Int32(0)).ir_value())
+    halves = Vec(llvm.bitcast(T.vec(2, T.i32), mask))
+    half = fx.Int32(halves[0]) | fx.Int32(halves[1])
+    return (half | half.shrui(fx.Int32(16))) & fx.Int32(0xFFFF)
+
+
+def _pack_slots(words, wave, lane):
+    """Pack the live columns of one 128-column step for `mxfp4_w2_skip_gfx950`.
+
+    `words` holds the live bits of the step's four waves. A live column takes the next
+    of 128 slots. Returns the lane's column, its LDS position in W2, a slot, the
+    slot's entry and whether to write it. Lanes 0-31 write the column of its slot. The
+    others mark the free slots with -1, which W2 turns into an out-of-range load.
+    """
+    i32 = fx.Int32
+    words = [i32(fx.rocdl.readfirstlane(T.i32, words[i])) for i in range(4)]
+    ones = [_ones(word) for word in words]
+    used = ones[0] + ones[1] + ones[2] + ones[3]
+    before, word = i32(0), words[0]
+    for i in range(3):
+        before = before + (wave > i32(i)).select(ones[i], i32(0))
+        word = (wave > i32(i)).select(words[i + 1], word)
+    bit = lane % i32(32)
+    live = (word.shrui(bit) & i32(1)) != i32(0)
+    slot = before + _ones(word & ((i32(1) << bit) - i32(1)))
+    position = (slot << i32(6)) | ((slot << i32(2)) & i32(0x30))
+    first = lane < i32(32)
+    column = wave * i32(32) + bit
+    return (
+        column,
+        live.select(position, i32(0)),
+        first.select(slot, column),
+        first.select(column, i32(-1)),
+        first.select(live, column >= used),
     )
 
 
@@ -307,8 +357,13 @@ def compile_prep_quant_sort(MAX_ITERS: int):
 
 
 @functools.cache
-def compile_stage1_w1_act_quant(INTER: int, WAVES: int, LA: int, STRIDED: bool):
-    """Compute W1, clamped ReLU squared and per-32 MXFP8 quantization."""
+def compile_stage1_w1_act_quant(
+    INTER: int, WAVES: int, LA: int, STRIDED: bool, PACK: bool
+):
+    """Compute W1, clamped ReLU squared and per-32 MXFP8 quantization.
+
+    PACK also stores the tables of `mxfp4_w2_skip_gfx950` after the scales.
+    """
     BN_PER_WAVE, CLAMP = 32, 16.0
     BN_WG = WAVES * BN_PER_WAVE
     assert INTER % BN_WG == 0
@@ -318,10 +373,17 @@ def compile_stage1_w1_act_quant(INTER: int, WAVES: int, LA: int, STRIDED: bool):
     K_STEPS = H // 128
     K_SCB = H // 256
     THREADS = WAVES * 64
+    assert not PACK or BN_WG == 128
+    ACTS_ROWS = PACK_ROWS if PACK else 16
     W1_EXPERT_BYTES = (INTER // 16) * K_STEPS * 1024
     S1_EXPERT_BYTES = (INTER // 32) * K_SCB * 256
 
     name = f"ml5_s1_i{INTER}_w{WAVES}_la{LA}_st{int(STRIDED)}"
+    name += "_pack" if PACK else ""
+
+    @fx.struct
+    class PackSmem:
+        raw: fx.Array[fx.Uint8, 384 + 16, 16]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
@@ -374,13 +436,18 @@ def compile_stage1_w1_act_quant(INTER: int, WAVES: int, LA: int, STRIDED: bool):
             arg_actq, num_records_bytes=max_blks * 16 * INTER
         )
         acts_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_acts, num_records_bytes=max_blks * 16 * (INTER // 32)
+            arg_acts, num_records_bytes=max_blks * ACTS_ROWS * (INTER // 32)
         )
 
         sc_lane = q16 * fx.Int32(16) + l16
         w_lane_dw = (q16 * fx.Int32(256) + l16 * fx.Int32(16)) // fx.Int32(4)
         n_base32 = (n_blk * fx.Int32(WAVES) + wave) * fx.Int32(N_PAIRS)
         n_base16 = (n_blk * fx.Int32(WAVES) + wave) * fx.Int32(N_TILES16)
+
+        if const_expr(PACK):
+            shared = fx.Int32(
+                fx.ptrtoint(fx.SharedAllocator().allocate(PackSmem).peek().raw.ptr)
+            )
 
         def do_blk(blk):
             e = fx.Int32(
@@ -532,6 +599,7 @@ def compile_stage1_w1_act_quant(INTER: int, WAVES: int, LA: int, STRIDED: bool):
             accs = _pin_accumulators(accs)
 
             row_base = q16 * fx.Int32(4)
+            seen0 = seen1 = fx.Int32(0)
             if row_base < cnt:
                 for ri in range_constexpr(4):
                     row = row_base + fx.Int32(ri)
@@ -553,6 +621,8 @@ def compile_stage1_w1_act_quant(INTER: int, WAVES: int, LA: int, STRIDED: bool):
                             q01 = _e4m3_pair(v0 * rescale, v1 * rescale)
                             q0 = q01 & fx.Int32(0xFF)
                             q1 = q01.shrui(fx.Int32(8))
+                            if const_expr(PACK):
+                                seen0, seen1 = seen0 | q0, seen1 | q1
                             col_base = (n_base32 + fx.Int32(cp)) * fx.Int32(32)
                             p0_16 = q0 | (_xor_lane(q0, 1, None) << fx.Int32(8))
                             dw0 = p0_16 | (_xor_lane(p0_16, 2, None) << fx.Int32(16))
@@ -567,13 +637,55 @@ def compile_stage1_w1_act_quant(INTER: int, WAVES: int, LA: int, STRIDED: bool):
                                     dw1, actq_rsrc, dw_base + fx.Int32(4)
                                 )
                             if l16 == fx.Int32(0):
+                                scale_col = n_base32 + fx.Int32(cp)
+                                if const_expr(PACK):
+                                    # W2 reads the steps of one lane group at once.
+                                    scale_col = wave * fx.Int32(INTER // 128) + n_blk
                                 buffer_ops.buffer_store(
                                     sb.to(fx.Int8),
                                     acts_rsrc,
-                                    out_row * fx.Int32(INTER // 32)
-                                    + n_base32
-                                    + fx.Int32(cp),
+                                    out_row * fx.Int32(INTER // 32) + scale_col,
                                 )
+            if const_expr(PACK):
+                word = _columns(seen0) | (_columns(seen1) << fx.Int32(16))
+                live_ptr = shared + fx.Int32(384)
+                if lane == fx.Int32(0):
+                    fx.ptr_store(word, _lds_ptr(live_ptr, T.i32, wave * fx.Int32(4)))
+                fx.gpu.barrier()
+                live = [
+                    fx.ptr_load(_lds_ptr(live_ptr, T.i32, fx.Int32(i * 4)))
+                    for i in range(4)
+                ]
+                column, position, slot, entry, write = _pack_slots(live, wave, lane)
+                # Lane l of W2 reads columns 32q+r and 32q+r+16, l = 16q+r.
+                at = column // fx.Int32(32) * fx.Int32(64)
+                at = at + column % fx.Int32(16) * fx.Int32(4)
+                at = at + column // fx.Int32(16) % fx.Int32(2) * fx.Int32(2)
+                if lane < fx.Int32(32):
+                    fx.ptr_store(
+                        position.to(fx.Int16), _lds_ptr(shared, T.i16, at, align=2)
+                    )
+                if write:
+                    at = fx.Int32(256) + slot
+                    fx.ptr_store(entry.to(fx.Int8), _lds_ptr(shared, T.i8, at, align=1))
+                fx.gpu.barrier()
+                # Three waves write one whole 128-byte line each.
+                line = (wave * fx.Int32(8) + lane % fx.Int32(8)) * fx.Int32(16)
+                table = (max_blks + blk * fx.Int32(6)) * fx.Int32(INTER // 2)
+                buffer_ops.buffer_store(
+                    llvm.load(
+                        T.vec(4, T.i32),
+                        llvm.inttoptr(
+                            ir.Type.parse("!llvm.ptr<3>"),
+                            fx.as_ir_value(shared + line),
+                        ),
+                        alignment=16,
+                    ),
+                    acts_rsrc,
+                    table + n_blk * fx.Int32(384) + line,
+                    mask=(lane < fx.Int32(8)) & (wave < fx.Int32(3)),
+                    offset_is_bytes=True,
+                )
 
         if const_expr(not STRIDED):
             blk = fx.block_idx.y
@@ -927,8 +1039,13 @@ def fused_mxfp4_experts_decode(
     s2_sh: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    w2_rows: torch.Tensor | None = None,
 ) -> None:
-    """Run one TP shard of at most 160 tokens on preshuffled weights."""
+    """Run one TP shard of at most 160 tokens on preshuffled weights.
+
+    For two tokens or more, `w2_rows` (`mxfp4_w2_skip_gfx950.w2_to_rows`) serves W2
+    and the rows that meet zero activations are skipped. The result is the same bits.
+    """
     M = x.shape[0]
     INTER = w1_sh.shape[1]
     routes = M * TOPK
@@ -946,8 +1063,9 @@ def fused_mxfp4_experts_decode(
     blk_expert, blk_count = topk_ids.new_empty(max_blks), topk_ids.new_empty(max_blks)
     blk_routes = topk_ids.new_empty(max_blks * 16)
     total_blks = topk_ids.new_empty(1)
+    skip = w2_rows is not None and M > 1
     actq = xq.new_empty((max_blks * 16, INTER))
-    acts = xs.new_empty((max_blks * 16, INTER // 32))
+    acts = xs.new_empty((max_blks * (PACK_ROWS if skip else 16), INTER // 32))
     down = topk_weights.new_empty((routes, H))
 
     if routes <= 160:
@@ -963,20 +1081,31 @@ def fused_mxfp4_experts_decode(
         w1_waves, w1_ahead, w2_ahead = 4, 6, 4
         strided = False
         gy = max_blks
+    if skip:
+        w1_waves = 4  # `PACK` needs whole 128-column steps
 
     compile_prep_quant_sort((routes + 511) // 512)(
         *(t.data_ptr() for t in (x, xq, xs, topk_ids)),
         *(t.data_ptr() for t in (blk_expert, blk_count, blk_routes, total_blks)),
         routes, M, max_blks, st,
     )  # fmt: skip
-    compile_stage1_w1_act_quant(INTER, w1_waves, w1_ahead, strided)(
+    compile_stage1_w1_act_quant(INTER, w1_waves, w1_ahead, strided, skip)(
         *(t.data_ptr() for t in (xq, xs, w1_sh, s1_sh)),
         *(t.data_ptr() for t in (blk_expert, blk_count, blk_routes, total_blks)),
         actq.data_ptr(), acts.data_ptr(), M, max_blks, gy, st,
     )  # fmt: skip
-    compile_stage2_w2(INTER, w2_ahead, 2, strided)(
-        *(t.data_ptr() for t in (actq, acts, w2_sh, s2_sh)),
-        *(t.data_ptr() for t in (blk_expert, blk_count, blk_routes, total_blks)),
-        topk_weights.data_ptr(), down.data_ptr(), routes, M, max_blks, gy, st,
-    )  # fmt: skip
+    if skip:
+        mxfp4_w2_skip_gfx950.run(
+            (total_blks, blk_expert, blk_count, blk_routes, acts),
+            (actq, w2_rows, s2_sh, topk_weights, down),
+            max_blks,
+            routes,
+            st,
+        )
+    else:
+        compile_stage2_w2(INTER, w2_ahead, 2, strided)(
+            *(t.data_ptr() for t in (actq, acts, w2_sh, s2_sh)),
+            *(t.data_ptr() for t in (blk_expert, blk_count, blk_routes, total_blks)),
+            topk_weights.data_ptr(), down.data_ptr(), routes, M, max_blks, gy, st,
+        )  # fmt: skip
     compile_sum_top10()(down.data_ptr(), topk_ids.data_ptr(), output.data_ptr(), M, st)

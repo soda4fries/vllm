@@ -6,6 +6,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
     RocmTritonMxfp4Mxfp8Experts,
 )
+from vllm.model_executor.utils import refill_derived
 from vllm.models.mistral.mistral5.amd.mxfp4_decode_gfx950 import (
     fused_mxfp4_experts_decode,
 )
@@ -13,13 +14,18 @@ from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
     fused_mxfp4_experts_prefill,
     preshuffle_expert_weights,
 )
+from vllm.models.mistral.mistral5.amd.mxfp4_w2_skip_gfx950 import w2_to_rows
 
 # Larger batches run the prefill kernels.
 MAX_DECODE_TOKENS = 160
 
 
 class MistralFlydslMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
-    """FlyDSL decode and prefill experts on preshuffled weights."""
+    """FlyDSL decode and prefill experts on preshuffled weights.
+
+    Decode reads W2 from a second copy of its codes, in rows along the intermediate
+    axis, so that it can skip the rows that meet zero activations.
+    """
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -30,10 +36,15 @@ class MistralFlydslMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
                 layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias, activation_key
             )
         )
+        # Refilled in place on reload: captured graphs keep its address.
+        refill_derived(layer, "_experts_w2_rows", w2_to_rows(w2))
         w13, w13_scale, w2, w2_scale = preshuffle_expert_weights(
             w13, w13_scale, w2, w2_scale
         )
         return w13, w2, w13_scale, w2_scale, None, None
+
+    def process_weights_after_loading(self, layer) -> None:
+        self.w2_rows = layer._experts_w2_rows
 
     def workspace_shapes(
         self,
@@ -69,9 +80,8 @@ class MistralFlydslMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
         assert expert_map is None and not apply_router_weight_on_input
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
-        run = (
-            fused_mxfp4_experts_decode
-            if hidden_states.shape[0] <= MAX_DECODE_TOKENS
-            else fused_mxfp4_experts_prefill
-        )
-        run(output, hidden_states, w1, s1, w2, s2, topk_ids, topk_weights)
+        args = (output, hidden_states, w1, s1, w2, s2, topk_ids, topk_weights)
+        if hidden_states.shape[0] <= MAX_DECODE_TOKENS:
+            fused_mxfp4_experts_decode(*args, w2_rows=self.w2_rows)
+        else:
+            fused_mxfp4_experts_prefill(*args)
