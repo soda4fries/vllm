@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""`RdnaMxfp8LinearKernel` on gfx1151 against `EmulationMxfp8LinearKernel`.
+
+Inputs the kernel serves by expanding the weight to BF16 must match emulation
+bit for bit: both run the same BF16 GEMM on the same BF16 weight. The FlyDSL
+kernels accumulate in FP32 in their own order and round once to BF16, so they
+are compared against an FP32 product of the dequantized weight within BF16
+rounding (2**-8 relative) plus a worst-case FP32 summation error.
+
+Run `pytest tests/kernels/quantization/test_rdna_mxfp8_linear.py`.
+"""
+
+import copy
+
+import pytest
+import torch
+
+from vllm.platforms import current_platform
+
+if not current_platform.is_rocm():
+    pytest.skip("ROCm only", allow_module_level=True)
+
+from vllm.model_executor.kernels.linear.mxfp8.emulation import (  # noqa: E402
+    EmulationMxfp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (  # noqa: E402
+    Mxfp8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.mxfp8.rdna import (  # noqa: E402
+    RdnaMxfp8LinearKernel,
+    _expand,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (  # noqa: E402
+    _mxfp8_e4m3_quantize_torch,
+    dequant_mxfp8_to_bf16,
+)
+
+pytestmark = pytest.mark.skipif(
+    not RdnaMxfp8LinearKernel.is_supported()[0],
+    reason=str(RdnaMxfp8LinearKernel.is_supported()[1]),
+)
+
+# (N, K) covering each GEMV wave split: N <= 512, K % 4096 == 0, and the rest.
+SHAPES = [(512, 4096), (4096, 3072), (3072, 4096), (1536, 2048)]
+
+
+def _make_layer(n: int, k: int, bias: bool) -> torch.nn.Module:
+    weight, weight_scale = _mxfp8_e4m3_quantize_torch(
+        torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.05
+    )
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
+    layer.bias = (
+        torch.nn.Parameter(torch.randn(n, device="cuda", dtype=torch.bfloat16))
+        if bias
+        else None
+    )
+    return layer
+
+
+def _run(kernel_cls, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    layer = copy.deepcopy(layer)
+    kernel = kernel_cls(Mxfp8LinearLayerConfig(weight_shape=tuple(layer.weight.shape)))
+    kernel.process_weights_after_loading(layer)
+    return kernel.apply_weights(layer, x, layer.bias)
+
+
+def _assert_close_to_fp32(out, x, layer):
+    """BF16 rounding of the FP32 product plus worst-case FP32 summation error."""
+    w = dequant_mxfp8_to_bf16(layer.weight, layer.weight_scale).float()
+    ref = x.float() @ w.T
+    if layer.bias is not None:
+        ref += layer.bias.float()
+    magnitude = x.float().abs() @ w.abs().T
+    bound = ref.abs() * 2**-8 + magnitude * x.shape[-1] * 2**-24
+    err = (out.float() - ref).abs()
+    assert torch.isfinite(out).all()
+    assert (err <= bound).all(), (err - bound).max()
+
+
+@torch.inference_mode()
+def test_rdna_mxfp8_expand_matches_dequant():
+    layer = _make_layer(1024, 2048, bias=False)
+    expected = dequant_mxfp8_to_bf16(layer.weight, layer.weight_scale)
+    assert torch.equal(_expand(layer.weight, layer.weight_scale), expected)
+
+
+@pytest.mark.parametrize("n,k", SHAPES)
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 2, 4, 5, 8, 16])
+@torch.inference_mode()
+def test_rdna_mxfp8_gemv_matches_reference(n, k, bias, num_tokens):
+    torch.manual_seed(0)
+    layer = _make_layer(n, k, bias)
+    x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
+    _assert_close_to_fp32(_run(RdnaMxfp8LinearKernel, layer, x), x, layer)
+
+
+@torch.inference_mode()
+def test_rdna_mxfp8_gemv_extreme_scales():
+    """Blocks with E8M0 scales below 10 take the exact decode path."""
+    torch.manual_seed(0)
+    layer = _make_layer(512, 4096, bias=False)
+    layer.weight_scale.data[:, ::3] = torch.randint(
+        0, 10, layer.weight_scale[:, ::3].shape, device="cuda", dtype=torch.uint8
+    )
+    x = torch.randn(4, 4096, device="cuda", dtype=torch.bfloat16)
+    _assert_close_to_fp32(_run(RdnaMxfp8LinearKernel, layer, x), x, layer)
+
+
+@pytest.mark.parametrize("n,k", SHAPES)
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("num_tokens", [17, 64, 300])
+@torch.inference_mode()
+def test_rdna_mxfp8_expanded_matches_emulation(n, k, bias, num_tokens):
+    torch.manual_seed(0)
+    layer = _make_layer(n, k, bias)
+    x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
+    out = _run(RdnaMxfp8LinearKernel, layer, x)
+    assert torch.equal(out, _run(EmulationMxfp8LinearKernel, layer, x))

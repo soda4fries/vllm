@@ -23,6 +23,7 @@ from vllm.model_executor.kernels.linear import (
     HummingMxfp8LinearKernel,
     MarlinMxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
+    RdnaMxfp8LinearKernel,
     RocmDotScaledMxfp8LinearKernel,
     TorchMxFp8LinearKernel,
     init_mxfp8_linear_kernel,
@@ -262,6 +263,34 @@ def test_init_mxfp8_linear_kernel_rocm_monokernel():
         kernel = init_mxfp8_linear_kernel(weight_shape=_AITER_TUNED_SHAPE)
 
     assert isinstance(kernel, RocmDotScaledMxfp8LinearKernel)
+
+
+@pytest.mark.parametrize(
+    ("weight_shape", "expected_kernel_cls"),
+    [((3072, 4096), RdnaMxfp8LinearKernel), ((3072, 1536), EmulationMxfp8LinearKernel)],
+)
+def test_init_mxfp8_linear_kernel_rdna(weight_shape, expected_kernel_cls):
+    """On gfx1151 the RDNA kernel takes K divisible by 1024; other shapes fall
+    through to emulation."""
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch.object(
+            AiterFlyDSLMxfp8LinearKernel, "is_supported", return_value=(False, "")
+        ),
+        patch.object(
+            AiterTritonMxfp8LinearKernel, "is_supported", return_value=(False, "")
+        ),
+        patch.object(
+            RocmDotScaledMxfp8LinearKernel, "is_supported", return_value=(False, "")
+        ),
+        patch.object(RdnaMxfp8LinearKernel, "is_supported", return_value=(True, None)),
+    ):
+        platform._enum = PlatformEnum.ROCM
+        kernel = init_mxfp8_linear_kernel(
+            weight_shape=weight_shape, activation_quant_key=None
+        )
+
+    assert type(kernel) is expected_kernel_cls
 
 
 def test_aiter_mxfp8_not_supported_when_batch_invariant():

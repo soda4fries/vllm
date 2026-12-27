@@ -6648,6 +6648,19 @@ steps:
   - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
   - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
 
+- label: ":amd: (Strix Halo) MXFP8 Linear Kernels"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/model_executor/kernels/linear/mxfp8/
+  - tests/kernels/quantization/test_rdna_mxfp8_linear.py
+  commands:
+  - pytest -v -s tests/kernels/quantization/test_rdna_mxfp8_linear.py
+
 - label: ":amd: (R9700) Attention Kernels"
   timeout_in_minutes: 60
   mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
