@@ -1,0 +1,742 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""gfx950 BF16 GEMMs for Mistral 5's small-batch projections.
+
+Each kernel reproduces the reduction order of the GEMM that
+`rocm_unquantized_gemm_impl` picks for the same shape on a 256-CU gfx950, so
+the outputs are bit-identical to it. Four rows follow wvSplitK's DOT2 and DPP
+tree. Larger row counts use MFMA with the same 512-element shards, Stream-K
+splits and StaggerU rotation as wvSplitKrc or the hipBLASLt solution.
+"""
+
+import functools
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+import torch
+from aiter.ops.flydsl.kernels import buffer_ops
+from aiter.ops.flydsl.kernels.kernels_common import create_llvm_ptr
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
+
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.utils import (
+    rocm_unquantized_gemm_fake,
+    rocm_unquantized_gemm_impl,
+)
+from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
+_WIDE_ROWS = range(72, 129, 8)
+# The first 16 kernel-argument dwords arrive preloaded in SGPRs.
+_HINTS = {
+    "llvm_options": {
+        "amdgpu-kernarg-preload": True,
+        "amdgpu-kernarg-preload-count": 16,
+    },
+}
+WAVE_SIZE = 64
+DMA_VEC = 8
+MFMA_K = 32
+GFX950_NUM_XCDS = 8
+A_CHUNK = 8
+K_STEP = WAVE_SIZE * A_CHUNK
+
+
+@functools.lru_cache(maxsize=256)
+def compile_exact_small_gemm(
+    n: int,
+    k: int,
+    block_m: int,
+    block_n: int,
+    block_k: int,
+    stages: int,
+    k_waves: int,
+    mode: str,
+    use_xcd: bool = True,
+):
+    """MFMA BF16 GEMM with the K split of wvSplitKrc (`wvsplitkrc`), a single
+    sequential K loop (`seq`), or hipBLASLt's LSU=4 split rotated by M or N
+    tile (`lsu4_m`, `lsu4_n`)."""
+    assert block_m in (16, 32), f"block_m={block_m} must be 16 or 32"
+    assert block_n % 16 == 0
+    assert block_k % MFMA_K == 0 and WAVE_SIZE % (block_k // DMA_VEC) == 0
+    assert k % block_k == 0
+
+    TA, TN, KC, K_WAVES = block_m, block_n, block_k, k_waves
+    MF = TA // 16
+    NF = TN // 16
+    N_BLOCKS = (n + TN - 1) // TN
+    CPR = KC // DMA_VEC
+    ROWS_PER_INST = WAVE_SIZE // CPR
+    assert TA % ROWS_PER_INST == 0 and TN % ROWS_PER_INST == 0
+    R = TA + TN
+    IPC = R // ROWS_PER_INST
+    A_INSTS = TA // ROWS_PER_INST
+    STEPS = KC // MFMA_K
+    STAGE_ELEMS = R * KC
+    BLOCK_THREADS = K_WAVES * WAVE_SIZE
+    ROW_GROUP = max(1, 16 // CPR)
+    XCD = (
+        GFX950_NUM_XCDS
+        if (use_xcd and N_BLOCKS >= GFX950_NUM_XCDS and N_BLOCKS % GFX950_NUM_XCDS == 0)
+        else 0
+    )
+    N_ALIGNED = n % TN == 0
+
+    # Determine per-wave K chunks and stages
+    if mode == "seq":
+        assert K_WAVES == 1
+        CHUNKS = k // KC
+        KS = k
+    elif mode == "wvsplitkrc":
+        if K_WAVES > 1:
+            assert k % 512 == 0 and k // 512 == K_WAVES
+            KS = 512
+            CHUNKS = KS // KC
+        else:
+            KS = k
+            CHUNKS = k // KC
+    elif mode in ("lsu4_m", "lsu4_n"):
+        assert k % 1024 == 0 and K_WAVES == 4 and 256 % KC == 0
+        KS = k // 4  # 768 for K=3072
+        CHUNKS = KS // KC  # 3 DUs * (256 // KC)
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+
+    max_lds_st = max(1, (163840 // 2) // (K_WAVES * STAGE_ELEMS))
+    ST = min(stages, CHUNKS, max_lds_st)
+    assert (ST - 1) * IPC <= 63, f"vmcnt overflow: ST={ST}, IPC={IPC}"
+
+    WAVE_ELEMS = ST * STAGE_ELEMS
+    # Check LDS capacity for both mainloop ring and K_WAVES > 1 reduction
+    RED_ELEMS_F32 = MF * NF * WAVE_SIZE * 4  # per wave in swapped accumulator order
+    if K_WAVES > 1:
+        WAVE_ELEMS = max(WAVE_ELEMS, RED_ELEMS_F32 * 2)  # bf16 elems = 2 * f32 elems
+    LDS_ELEMS = K_WAVES * WAVE_ELEMS
+    assert LDS_ELEMS * 2 <= 163840, f"LDS overflow: {LDS_ELEMS * 2} bytes"
+
+    EPI_SLOTS = MF * (TN // 4) * 16
+
+    def swz(r, c):
+        return c ^ ((r // ROW_GROUP) % CPR)
+
+    @fx.struct
+    class ExactSmem:
+        buf: fx.Array[fx.BFloat16, LDS_ELEMS, 16]
+
+    KERNEL_NAME = f"exact_bf16_{mode}_n{n}_k{k}_t{TA}x{TN}x{KC}x{ST}_kw{K_WAVES}"
+
+    def mfma(b_fr, a_fr, acc):
+        return rocdl.mfma_f32_16x16x32_bf16(T.f32x4, [b_fr, a_fr, acc, 0, 0, 0])
+
+    @flyc.kernel(known_block_size=[BLOCK_THREADS, 1, 1])
+    def kernel(
+        C: fx.Int64,
+        A: fx.Int64,
+        B: fx.Int64,
+        m: fx.Int32,
+    ):
+        acc_init = fx.Vector.filled(4, 0.0, fx.Float32)
+
+        lds = fx.SharedAllocator().allocate(ExactSmem).peek()
+        buf_ptr = lds.buf.ptr
+        red_ptr = fx.recast_iter(fx.Float32, buf_ptr)
+
+        tid = fx.Index(fx.thread_idx.x)
+        wid = tid // WAVE_SIZE
+        lane = tid % WAVE_SIZE
+        ln = lane % 16
+        lg = lane // 16
+
+        bid_x = fx.Index(fx.block_idx.x)
+        bid_y = fx.Index(fx.block_idx.y)
+
+        if const_expr(XCD > 0):
+            n0 = ((bid_x % XCD) * (N_BLOCKS // XCD) + bid_x // XCD) * TN
+        else:
+            n0 = bid_x * TN
+        m0 = bid_y * TA
+
+        m_i32 = m
+        m0_i32 = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(m0).ir_value()))
+        n0_i32 = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(n0).ir_value()))
+        rem_m = m_i32 - m0_i32
+        rem_m = (rem_m < fx.Int32(0)).select(fx.Int32(0), rem_m)
+        rem_m = (rem_m > fx.Int32(TA)).select(fx.Int32(TA), rem_m)
+        rem_m = fx.Int32(rocdl.readfirstlane(T.i32, rem_m.ir_value()))
+
+        if const_expr(N_ALIGNED):
+            rem_n = fx.Int32(TN)
+        else:
+            rn = fx.Int32(n) - n0_i32
+            rn = (rn < fx.Int32(0)).select(fx.Int32(0), rn)
+            rn = (rn > fx.Int32(TN)).select(fx.Int32(TN), rn)
+            rem_n = fx.Int32(rocdl.readfirstlane(T.i32, rn.ir_value()))
+
+        a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            A + fx.Int64(m0_i32) * (k * 2),
+            num_records_bytes=fx.Int64(rem_m) * (k * 2),
+        )
+        b_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            B + fx.Int64(n0_i32) * (k * 2),
+            num_records_bytes=fx.Int64(rem_n) * (k * 2),
+        )
+        c_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            C + fx.Int64(m0_i32) * (n * 2),
+            num_records_bytes=fx.Int64(rem_m) * (n * 2),
+        )
+
+        buf_i64 = fx.Int64(fx.ptrtoint(buf_ptr))
+        wave_off = rocdl.readfirstlane(
+            T.i64, fx.Int64(wid * (WAVE_ELEMS * 2)).ir_value()
+        )
+        wave_lds = buffer_ops.get_element_ptr(
+            create_llvm_ptr(buf_i64, fx.AddressSpace.Shared), wave_off
+        )
+
+        if const_expr(mode in ("lsu4_m", "lsu4_n")):
+            # Each wave w in 0..3 takes offset w*256 inside each DU=1024;
+            k_wave_off = wid * 256
+            num_du = k // 1024
+            chunks_per_du = 256 // KC
+            if const_expr(mode == "lsu4_m"):
+                stag_raw = fx.Int32(bid_y) & fx.Int32(1)
+            else:
+                stag_raw = (n0_i32 // fx.Int32(16)) & fx.Int32(1)
+            stag = fx.Int32(rocdl.readfirstlane(T.i32, stag_raw.ir_value()))
+            chunk_soff = []
+            for d_i in range_constexpr(num_du):
+                du_idx = (stag + fx.Int32(d_i)) % fx.Int32(num_du)
+                for c_i in range_constexpr(chunks_per_du):
+                    soff = (du_idx * fx.Int32(1024) + fx.Int32(c_i * KC)) * fx.Int32(2)
+                    chunk_soff.append(
+                        fx.Int32(rocdl.readfirstlane(T.i32, soff.ir_value()))
+                    )
+        else:
+            k_wave_off = wid * KS
+            chunk_soff = [fx.Int32(j * KC * 2) for j in range_constexpr(CHUNKS)]
+
+        def chunk0_offset(i):
+            p = lane + i * WAVE_SIZE
+            r = p // CPR
+            c = swz(r, p % CPR)
+            if const_expr(i < A_INSTS):
+                g = (r * k + k_wave_off + c * DMA_VEC) * 2
+            else:
+                g = ((r - TA) * k + k_wave_off + c * DMA_VEC) * 2
+            return fx.Int32(g)
+
+        vofs = [None] * IPC
+
+        def issue_chunk(j):
+            stage = j % ST
+            for i in range_constexpr(IPC):
+                lds_p = buffer_ops.get_element_ptr(
+                    wave_lds,
+                    static_byte_offset=stage * STAGE_ELEMS * 2 + i * WAVE_SIZE * 16,
+                )
+                rsrc = a_rsrc if const_expr(i < A_INSTS) else b_rsrc
+                cpol = "" if const_expr(i < A_INSTS) else " nt"
+                if const_expr(vofs[i] is None):
+                    vofs[i] = chunk0_offset(i)
+                llvm.InlineAsmOp(
+                    None,
+                    [
+                        lds_p,
+                        vofs[i].ir_value(),
+                        rsrc,
+                        chunk_soff[j].ir_value(),
+                    ],
+                    "s_mov_b32 m0, $0\n\t"
+                    "buffer_load_dwordx4 $1, $2, $3 off"
+                    "en" + cpol + " lds",
+                    "s,v,s,s",
+                    has_side_effects=True,
+                )
+                if const_expr(j == 0):
+                    rocdl.sched_barrier(0)
+
+        def read_frag(stage, row, s):
+            c = s * 4 + lg
+            slot = row * CPR + swz(row, c)
+            return fx.ptr_load(
+                buf_ptr
+                + fx.Int64(wid * WAVE_ELEMS + (stage * STAGE_ELEMS) + slot * DMA_VEC),
+                result_type=fx.Vector.make_type(DMA_VEC, fx.BFloat16),
+            )
+
+        for j in range_constexpr(ST):
+            issue_chunk(j)
+        rocdl.sched_barrier(0)
+
+        if const_expr(K_WAVES == 1 and mode == "wvsplitkrc"):
+            chunks_per_shard = 512 // KC
+            totals = [[acc_init] * NF for _ in range_constexpr(MF)]
+            accs = [[acc_init] * NF for _ in range_constexpr(MF)]
+            for j in range_constexpr(CHUNKS):
+                stage = j % ST
+                younger = min(CHUNKS, j + ST) - 1 - j
+                llvm.InlineAsmOp(
+                    None,
+                    [],
+                    f"s_waitcnt vmcnt({younger * IPC})",
+                    "",
+                    has_side_effects=True,
+                )
+                rocdl.sched_barrier(0)
+                frags = []
+                for s in range_constexpr(STEPS):
+                    a_fr = [
+                        read_frag(stage, ln + mf * 16, s) for mf in range_constexpr(MF)
+                    ]
+                    b_fr = [
+                        read_frag(stage, ln + (TA + nf * 16), s)
+                        for nf in range_constexpr(NF)
+                    ]
+                    frags.append((a_fr, b_fr))
+                if const_expr(j + ST < CHUNKS):
+                    llvm.InlineAsmOp(
+                        None, [], "s_waitcnt lgkmcnt(0)", "", has_side_effects=True
+                    )
+                    issue_chunk(j + ST)
+                rocdl.sched_barrier(0)
+                for s in range_constexpr(STEPS):
+                    a_fr, b_fr = frags[s]
+                    for mf in range_constexpr(MF):
+                        for nf in range_constexpr(NF):
+                            accs[mf][nf] = mfma(b_fr[nf], a_fr[mf], accs[mf][nf])
+                rocdl.sched_barrier(0)
+                # Flush shard into totals at shard boundary or last chunk
+                if const_expr(((j + 1) % chunks_per_shard == 0) or (j + 1 == CHUNKS)):
+                    for mf in range_constexpr(MF):
+                        for nf in range_constexpr(NF):
+                            if const_expr(j < chunks_per_shard):
+                                totals[mf][nf] = accs[mf][nf]
+                            else:
+                                totals[mf][nf] = fx.as_ir_value(
+                                    fx.Vector(totals[mf][nf]) + fx.Vector(accs[mf][nf])
+                                )
+                            accs[mf][nf] = acc_init
+            accs = totals
+        else:
+            accs = [[acc_init] * NF for _ in range_constexpr(MF)]
+            for j in range_constexpr(CHUNKS):
+                stage = j % ST
+                younger = min(CHUNKS, j + ST) - 1 - j
+                llvm.InlineAsmOp(
+                    None,
+                    [],
+                    f"s_waitcnt vmcnt({younger * IPC})",
+                    "",
+                    has_side_effects=True,
+                )
+                rocdl.sched_barrier(0)
+                frags = []
+                for s in range_constexpr(STEPS):
+                    a_fr = [
+                        read_frag(stage, ln + mf * 16, s) for mf in range_constexpr(MF)
+                    ]
+                    b_fr = [
+                        read_frag(stage, ln + (TA + nf * 16), s)
+                        for nf in range_constexpr(NF)
+                    ]
+                    frags.append((a_fr, b_fr))
+                if const_expr(j + ST < CHUNKS):
+                    llvm.InlineAsmOp(
+                        None, [], "s_waitcnt lgkmcnt(0)", "", has_side_effects=True
+                    )
+                    issue_chunk(j + ST)
+                rocdl.sched_barrier(0)
+                for s in range_constexpr(STEPS):
+                    a_fr, b_fr = frags[s]
+                    for mf in range_constexpr(MF):
+                        for nf in range_constexpr(NF):
+                            accs[mf][nf] = mfma(b_fr[nf], a_fr[mf], accs[mf][nf])
+                rocdl.sched_barrier(0)
+
+        if const_expr(K_WAVES == 1):
+            for mf in range_constexpr(MF):
+                for nf in range_constexpr(NF):
+                    out_v = fx.Vector(accs[mf][nf]).to(fx.BFloat16)
+                    col = fx.Int32(n0) + fx.Int32(nf * 16) + fx.Int32(lg * 4)
+                    c_off = fx.Int32(mf * 16 + ln) * fx.Int32(n) + col
+                    if const_expr(N_ALIGNED):
+                        buffer_ops.buffer_store(out_v, c_rsrc, c_off)
+                    else:
+                        buffer_ops.buffer_store(
+                            out_v, c_rsrc, c_off, mask=(col < fx.Int32(n))
+                        )
+            return
+
+        red_wave0 = wid * (WAVE_ELEMS // 2)
+        for mf in range_constexpr(MF):
+            for nf in range_constexpr(NF):
+                fx.ptr_store(
+                    accs[mf][nf],
+                    red_ptr
+                    + fx.Int64(red_wave0 + (mf * NF + nf) * (WAVE_SIZE * 4) + lane * 4),
+                )
+        gpu.barrier()
+
+        for base in range_constexpr(0, EPI_SLOTS, BLOCK_THREADS):
+            sl = tid + base
+            mf_s = sl // ((TN // 4) * 16)
+            rem = sl % ((TN // 4) * 16)
+            cg = rem // 16
+            rr = rem % 16
+
+            def reduce_store(mf_s, cg, rr):
+                src = (mf_s * NF + cg // 4) * (WAVE_SIZE * 4) + ((cg % 4) * 16 + rr) * 4
+                tot = fx.Vector.filled(4, 0.0, fx.Float32)
+                for w in range_constexpr(K_WAVES):
+                    v = fx.ptr_load(
+                        red_ptr + fx.Int64(src + w * (WAVE_ELEMS // 2)),
+                        result_type=fx.Vector.make_type(4, fx.Float32),
+                    )
+                    tot = v if const_expr(w == 0) else tot + v
+                out_v = tot.to(fx.BFloat16)
+                col = fx.Int32(n0) + fx.Int32(cg * 4)
+                c_off = fx.Int32(mf_s * 16 + rr) * fx.Int32(n) + col
+                if const_expr(N_ALIGNED):
+                    buffer_ops.buffer_store(out_v, c_rsrc, c_off)
+                else:
+                    buffer_ops.buffer_store(
+                        out_v, c_rsrc, c_off, mask=(col < fx.Int32(n))
+                    )
+
+            if const_expr(base + BLOCK_THREADS <= EPI_SLOTS):
+                reduce_store(mf_s, cg, rr)
+            else:
+                if sl < EPI_SLOTS:
+                    reduce_store(mf_s, cg, rr)
+
+    @flyc.jit
+    def launch(
+        C: fx.Int64,
+        A: fx.Int64,
+        B: fx.Int64,
+        m: fx.Int32,
+        gy: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel._func.__name__ = KERNEL_NAME
+        kernel(C, A, B, m).launch(
+            grid=(N_BLOCKS, gy, 1),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    launch.compile_hints = _HINTS
+    return launch
+
+
+@functools.lru_cache(maxsize=128)
+def compile_exact_wvsplitk_gemm(
+    m_static: int,
+    n1: int,
+    k: int,
+    ytile: int = 2,
+    n_waves: int = 4,
+    use_xcd: bool = True,
+):
+    """DOT2 + DPP BF16 GEMM in wvSplitK's reduction order (up to 4 rows)."""
+    assert 1 <= m_static <= 4
+    assert k % A_CHUNK == 0
+    assert ytile >= 1 and n_waves >= 1
+    TN = ytile * n_waves
+    N_BLOCKS1 = (n1 + TN - 1) // TN
+    BLOCK_THREADS = n_waves * WAVE_SIZE
+    K_ITERS = (k + K_STEP - 1) // K_STEP
+    XCD = (
+        GFX950_NUM_XCDS
+        if (
+            use_xcd
+            and N_BLOCKS1 >= GFX950_NUM_XCDS
+            and N_BLOCKS1 % GFX950_NUM_XCDS == 0
+        )
+        else 0
+    )
+
+    KERNEL_NAME = f"exact_wvsk_m{m_static}_n{n1}_k{k}_yt{ytile}_w{n_waves}"
+
+    def dot2_bf16(acc_f32, a_i32, b_i32):
+        return llvm.InlineAsmOp(
+            T.f32,
+            [a_i32, b_i32, acc_f32],
+            "v_dot2_f32_bf16 $0, $1, $2, $3",
+            "=v,v,v,0",
+            has_side_effects=False,
+        ).result
+
+    def dpp_reduce64(val_f32):
+        # wvSplitK_hf_sml_'s six-step DPP reduction.
+        # bound_ctrl:1 zeros out-of-bounds lanes; s_nop 1 avoids VALU->DPP hazard.
+        return llvm.InlineAsmOp(
+            T.f32,
+            [val_f32],
+            (
+                "v_mov_b32 $0, $1\n\t"
+                "s_nop 1\n\t"
+                "v_add_f32_dpp $0, $0, $0 row_shr:8 "
+                "row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+                "s_nop 1\n\t"
+                "v_add_f32_dpp $0, $0, $0 row_shr:4 "
+                "row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+                "s_nop 1\n\t"
+                "v_add_f32_dpp $0, $0, $0 row_shr:2 "
+                "row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+                "s_nop 1\n\t"
+                "v_add_f32_dpp $0, $0, $0 row_shr:1 "
+                "row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+                "s_nop 1\n\t"
+                "v_add_f32_dpp $0, $0, $0 row_bcast:15 "
+                "row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+                "s_nop 1\n\t"
+                "v_add_f32_dpp $0, $0, $0 row_bcast:31 "
+                "row_mask:0xf bank_mask:0xf bound_ctrl:1"
+            ),
+            "=&v,v",
+            has_side_effects=True,
+        ).result
+
+    @flyc.kernel(known_block_size=[BLOCK_THREADS, 1, 1])
+    def kernel(
+        C1: fx.Int64,
+        A: fx.Int64,
+        B1: fx.Int64,
+    ):
+        tid = fx.Index(fx.thread_idx.x)
+        wid = fx.Int32(
+            rocdl.readfirstlane(T.i32, fx.Int32(tid // WAVE_SIZE).ir_value())
+        )
+        lane = fx.Int32(tid % WAVE_SIZE)
+        bid = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(fx.block_idx.x).ir_value()))
+
+        if const_expr(XCD > 0):
+            b1_swz = (bid % fx.Int32(XCD)) * fx.Int32(
+                N_BLOCKS1 // XCD
+            ) + bid // fx.Int32(XCD)
+        else:
+            b1_swz = bid
+        col0 = fx.Int32(
+            rocdl.readfirstlane(
+                T.i32,
+                ((b1_swz * fx.Int32(n_waves) + wid) * fx.Int32(ytile)).ir_value(),
+            )
+        )
+        cur_n = fx.Int32(n1)
+        b_base = B1
+        c_base = C1
+
+        a_rsrcs = [
+            buffer_ops.create_buffer_resource_from_addr(
+                A + fx.Int64(r * k * 2),
+                num_records_bytes=fx.Int64(k * 2),
+            )
+            for r in range_constexpr(m_static)
+        ]
+
+        b_rsrcs = []
+        for y in range_constexpr(ytile):
+            c_y = col0 + fx.Int32(y)
+            valid = c_y < cur_n
+            c_safe = fx.Int32(
+                rocdl.readfirstlane(T.i32, valid.select(c_y, fx.Int32(0)).ir_value())
+            )
+            nbytes = fx.Int64(
+                rocdl.readfirstlane(
+                    T.i64, valid.select(fx.Int64(k * 2), fx.Int64(0)).ir_value()
+                )
+            )
+            b_rsrcs.append(
+                buffer_ops.create_buffer_resource_from_addr(
+                    b_base + fx.Int64(c_safe) * (k * 2),
+                    num_records_bytes=nbytes,
+                )
+            )
+
+        c_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            c_base,
+            num_records_bytes=fx.Int64(m_static) * fx.Int64(cur_n) * 2,
+        )
+
+        # Accumulators: acc[r][y] in fp32
+        zero_f = fx.Float32(0.0).ir_value()
+        accs = [[zero_f] * ytile for _ in range_constexpr(m_static)]
+
+        # Prefetch and stream K_ITERS chunks of 512 (8 bf16 = 4 x i32 per lane)
+
+        lane_off = lane * fx.Int32(4)
+
+        def load_b_step(ki):
+            return [
+                buffer_ops.buffer_load(
+                    b_rsrcs[y],
+                    lane_off,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                    cache_modifier=2,
+                    soffset_bytes=ki * K_STEP * 2,
+                )
+                for y in range_constexpr(ytile)
+            ]
+
+        def load_a_step(ki):
+            return [
+                buffer_ops.buffer_load(
+                    a_rsrcs[r],
+                    lane_off,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                    cache_modifier=0,
+                    soffset_bytes=ki * K_STEP * 2,
+                )
+                for r in range_constexpr(m_static)
+            ]
+
+        b_cur = load_b_step(0)
+        a_cur = load_a_step(0)
+        for ki in range_constexpr(K_ITERS):
+            if const_expr(ki + 1 < K_ITERS):
+                b_nxt = load_b_step(ki + 1)
+                a_nxt = load_a_step(ki + 1)
+            for r in range_constexpr(m_static):
+                av = fx.Vector(a_cur[r])
+                for y in range_constexpr(ytile):
+                    bv = fx.Vector(b_cur[y])
+                    for p in range_constexpr(4):
+                        accs[r][y] = dot2_bf16(
+                            accs[r][y], fx.as_ir_value(av[p]), fx.as_ir_value(bv[p])
+                        )
+            if const_expr(ki + 1 < K_ITERS):
+                b_cur = b_nxt
+                a_cur = a_nxt
+
+        rocdl.sched_barrier(0)
+        for r in range_constexpr(m_static):
+            for y in range_constexpr(ytile):
+                accs[r][y] = dpp_reduce64(accs[r][y])
+        rocdl.sched_barrier(0)
+
+        if lane == fx.Int32(WAVE_SIZE - 1):
+            for r in range_constexpr(m_static):
+                for y in range_constexpr(ytile):
+                    c_y = col0 + fx.Int32(y)
+                    val_bf16 = fx.Float32(accs[r][y]).to(fx.BFloat16)
+                    c_off = fx.Int32(r) * cur_n + c_y
+                    buffer_ops.buffer_store(val_bf16, c_rsrc, c_off, mask=(c_y < cur_n))
+
+    @flyc.jit
+    def launch(
+        C1: fx.Int64,
+        A: fx.Int64,
+        B1: fx.Int64,
+        stream: fx.Stream,
+    ):
+        kernel._func.__name__ = KERNEL_NAME
+        kernel(C1, A, B1).launch(
+            grid=(N_BLOCKS1, 1, 1),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    launch.compile_hints = _HINTS
+    return launch
+
+
+def _valid(x: torch.Tensor, w: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and x.device == w.device
+        and x.dtype == w.dtype == torch.bfloat16
+        and x.ndim == w.ndim == 2
+        and x.shape[1] == w.shape[1]
+        and x.is_contiguous()
+        and w.is_contiguous()
+    )
+
+
+def try_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
+    if not _valid(x, w):
+        return None
+    m = x.shape[0]
+    n, k = w.shape
+    if m == 4:
+        if (n, k) == (768, 3072):
+            exe = compile_exact_wvsplitk_gemm(m, n, k, 1, 4)
+        elif n == 3072 and k in (768, 1536):
+            exe = compile_exact_wvsplitk_gemm(m, n, k, 2, 2)
+        else:
+            return None
+        out = x.new_empty((m, n))
+        _run_compiled(
+            exe,
+            out.data_ptr(),
+            x.data_ptr(),
+            w.data_ptr(),
+            fx.Stream(torch.cuda.current_stream(x.device)),
+        )
+        return out
+    if m in _WIDE_ROWS and (n, k) == (3072, 768):
+        cfg = (32, 32, 128, 4, 1, "seq")
+    elif m not in (12, 16, 24, 32, 48, 64):
+        return None
+    elif n == 132 and k == 3072:
+        # hipBLASLt 18675 rotates by N tile, 19305 by M tile.
+        cfg = (16, 16, 128, 2, 4, "lsu4_n" if m <= 16 else "lsu4_m", False)
+    elif n == 768 and k == 3072:
+        cfg = (
+            (16, 16, 128, 3, 6, "wvsplitkrc")
+            if m <= 32
+            else (16, 16, 128, 2, 4, "lsu4_m")
+        )
+    elif n == 3072 and k in (768, 1536):
+        if m >= 48:
+            cfg = (32, 32, 128, 4, 1, "seq")
+        elif k == 768:
+            cfg = (16, 16, 128, 4, 1, "wvsplitkrc")
+        elif m == 16:
+            cfg = (16, 16, 128, 3, 3, "wvsplitkrc")
+        else:
+            return None
+    else:
+        return None
+    exe = compile_exact_small_gemm(n, k, *cfg)
+    out = x.new_empty((m, n))
+    _run_compiled(
+        exe,
+        out.data_ptr(),
+        x.data_ptr(),
+        w.data_ptr(),
+        m,
+        (m + cfg[0] - 1) // cfg[0],
+        fx.Stream(torch.cuda.current_stream(x.device)),
+    )
+    return out
+
+
+def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    out = try_linear(x, weight)
+    return rocm_unquantized_gemm_impl(x, weight) if out is None else out
+
+
+direct_register_custom_op(
+    "mistral5_exact_bf16_linear", _linear, fake_impl=rocm_unquantized_gemm_fake
+)
+
+
+class ExactBF16LinearMethod(UnquantizedLinearMethod):
+    """Unquantized linear whose row counts and shapes covered by `try_linear`
+    run the FlyDSL kernels, and the rest `rocm_unquantized_gemm_impl`."""
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            return super().apply(layer, x, bias)
+        return torch.ops.vllm.mistral5_exact_bf16_linear(x, layer.weight)

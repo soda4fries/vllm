@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.layers.linear import LinearBase
 
 
 def verify_device(vllm_config: "VllmConfig") -> None:
@@ -45,3 +46,32 @@ def verify_device(vllm_config: "VllmConfig") -> None:
                 f"Mistral 5 on ROCm does not support dense/off attention "
                 f"in layer {spec.layer_idx}; non-GDP layers require sparse DSA."
             )
+
+
+def use_exact_bf16_gemms(vllm_config: "VllmConfig", *layers: "LinearBase") -> bool:
+    """Run these BF16 linears through `flydsl_exact_bf16`.
+
+    Only where its kernels reproduce `rocm_unquantized_gemm_impl` bit for bit:
+    skinny GEMMs and AITER's tuned GEMM enabled on a 256-CU gfx950.
+    """
+    from vllm import envs
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.utils.platform_utils import num_compute_units
+
+    if not (
+        envs.VLLM_ROCM_USE_SKINNY_GEMM
+        and rocm_aiter_ops.is_tgemm_enabled()
+        and not envs.VLLM_BATCH_INVARIANT
+        and num_compute_units() == 256
+        and vllm_config.lora_config is None
+    ):
+        return False
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import (
+        ExactBF16LinearMethod,
+    )
+
+    for layer in layers:
+        assert type(layer.quant_method) is UnquantizedLinearMethod
+        layer.quant_method = ExactBF16LinearMethod()
+    return True

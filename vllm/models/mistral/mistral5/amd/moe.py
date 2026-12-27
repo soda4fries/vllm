@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk imp
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 
@@ -145,6 +146,9 @@ class MistralLatentMoE(nn.Module):
             bias=False,
             quant_config=None,
             prefix=f"{prefix}.routed_expert_up_proj",
+        )
+        use_exact_bf16_gemms(
+            vllm_config, self.routed_expert_down_proj, self.routed_expert_up_proj
         )
 
         scoring = getattr(config, "scoring_func", "sigmoid")

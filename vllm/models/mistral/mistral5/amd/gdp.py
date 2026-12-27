@@ -31,6 +31,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
@@ -273,6 +274,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             quant_config=None,
             prefix=f"{prefix}.o_proj",
         )
+        use_exact_bf16_gemms(vllm_config, self.o_proj)
         self.conv1d = MergedColumnParallelLinear(
             self.conv_kernel_size, qkv_dims, bias=False, prefix=f"{prefix}.conv1d"
         )

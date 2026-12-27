@@ -24,6 +24,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
+from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _pow2_scale
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -615,6 +616,7 @@ class Mistral5Indexer(nn.Module):
             disable_tp=True,
             prefix=f"{prefix}.wk_weights_proj",
         )
+        use_exact_bf16_gemms(vllm_config, self.wk_weights_proj)
         self.k_norm = LayerNorm(self.head_dim, eps=eps)
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         self.topk_indices_buffer = topk_indices_buffer

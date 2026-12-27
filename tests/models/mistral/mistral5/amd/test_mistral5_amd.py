@@ -247,3 +247,44 @@ def test_text_only_mtp_graph_replay_reads_updated_embeddings():
         out = draft(input_ids, positions, hidden)
         expected = hidden + input_ids[:, None]
         torch.testing.assert_close(out, expected)
+
+
+def _require_exact_bf16_device():
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx950
+    from vllm.utils.platform_utils import num_compute_units
+
+    if not (
+        on_gfx950() and num_compute_units() == 256 and rocm_aiter_ops.is_tgemm_enabled()
+    ):
+        pytest.skip("requires a 256-CU gfx950 with AITER linear enabled")
+
+
+_EXACT_BF16_ROWS = (12, 16, 24, 32, 48, 64)
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "rows"),
+    [(768, 3072, m) for m in (4, *_EXACT_BF16_ROWS)]
+    + [(3072, 768, m) for m in (4, *_EXACT_BF16_ROWS, *range(72, 129, 8))]
+    + [(3072, 1536, m) for m in (4, 16, 48, 64)]
+    + [(132, 3072, m) for m in _EXACT_BF16_ROWS],
+)
+def test_exact_bf16_linear_matches_rocm_gemm(n, k, rows):
+    """The FlyDSL GEMMs must reproduce `rocm_unquantized_gemm_impl` bit for bit.
+
+    It picks wvSplitK for 4 rows, wvSplitKrc for the `wvsplitkrc` configs and
+    AITER's tuned hipBLASLt GEMM for the rest.
+    """
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_linear
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = try_linear(x, weight)
+    assert actual is not None
+    assert torch.equal(actual, rocm_unquantized_gemm_impl(x, weight))
