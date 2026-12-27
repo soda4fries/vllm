@@ -410,25 +410,23 @@ def nano_tp1_experts():
     return w1, s1, w2, s2
 
 
-def _triton_experts(x, w1, s1, w2, s2, ids, weights, shuffled=False):
-    """Triton output and its per-route FP32 GEMM2 rows."""
+def _triton_routes(x, w1, s1, w2, s2, ids, weights):
+    """The FP32 GEMM2 rows of the Triton experts, one per route."""
     from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
         fused_mxfp4_experts,
     )
 
     routes = ids.numel()
-    out = torch.empty_like(x)
     ws13 = x.new_empty(routes, w1.shape[1])
     ws2 = x.new_empty(routes, 2 * x.shape[1])
-    fused_mxfp4_experts(
-        out, x, w1, s1, w2, s2, ids, weights, ws13, ws2, 16.0, shuffled=shuffled
-    )
-    return out, ws2.view(torch.float32).view(*ids.shape, -1)
+    out = torch.empty_like(x)
+    fused_mxfp4_experts(out, x, w1, s1, w2, s2, ids, weights, ws13, ws2, 16.0)
+    return ws2.view(torch.float32).view(*ids.shape, -1)
 
 
 def _routes(tokens, skewed):
     if skewed:
-        # Every token on the same ten experts: blocks of 64 rows, one masked token.
+        # Every token on the same ten experts, one masked token.
         ids = torch.arange(10, device="cuda", dtype=torch.int32).repeat(tokens, 1)
         ids[-1] = -1
     else:
@@ -440,53 +438,46 @@ def _routes(tokens, skewed):
 
 @requires_gfx950
 @pytest.mark.parametrize("skewed", [False, True])
-@pytest.mark.parametrize("tokens", [1, 4, 64, 160])
-def test_triton_experts_on_preshuffled_weights_match_raw(
-    nano_tp1_experts, tokens, skewed
-):
-    """Decode batches of the FlyDSL experts read the same weights the Triton way."""
-    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
-        preshuffle_expert_weights,
+@pytest.mark.parametrize("tokens", [1, 4, 64, 65, 160, 161, 1024, 4097])
+def test_flydsl_experts_match_triton(monkeypatch, nano_tp1_experts, tokens, skewed):
+    """FlyDSL reproduces the Triton routes bit for bit and sums them in torch order.
+
+    Decode runs 16-row MFMA tiles, which the Triton experts use in batch-invariant
+    mode. Prefill runs 32-row tiles, as Triton does for more than 64 tokens.
+    """
+    import vllm.envs as envs
+    from vllm.models.mistral.mistral5.amd.mxfp4_decode_gfx950 import (
+        fused_mxfp4_experts_decode,
     )
-
-    shuffled = preshuffle_expert_weights(*nano_tp1_experts)
-    x = torch.randn(tokens, 768, device="cuda", dtype=torch.bfloat16)
-    ids, weights = _routes(tokens, skewed)
-    expected, _ = _triton_experts(x, *nano_tp1_experts, ids, weights)
-    actual, _ = _triton_experts(x, *shuffled, ids, weights, shuffled=True)
-    assert torch.equal(actual, expected)
-
-
-@requires_gfx950
-@pytest.mark.parametrize("skewed", [False, True])
-@pytest.mark.parametrize("tokens", [161, 1024, 4097])
-def test_flydsl_prefill_matches_triton(nano_tp1_experts, tokens, skewed):
-    """FlyDSL reproduces the Triton routes bit for bit and sums them in torch order."""
+    from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx950 import (
+        MAX_DECODE_TOKENS,
+    )
     from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
         fused_mxfp4_experts_prefill,
         preshuffle_expert_weights,
     )
 
+    decode = tokens <= MAX_DECODE_TOKENS
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", decode)
+    run = fused_mxfp4_experts_decode if decode else fused_mxfp4_experts_prefill
     shuffled = preshuffle_expert_weights(*nano_tp1_experts)
     # Gate values on both sides of the activation's identity range.
     scale = torch.logspace(-2, 1, tokens, device="cuda")[:, None]
     x = (torch.randn(tokens, 768, device="cuda") * scale).bfloat16()
     ids, weights = _routes(tokens, skewed)
-    _, down = _triton_experts(x, *nano_tp1_experts, ids, weights)
-    expected = down.sum(dim=1).bfloat16()
-
     out = torch.full_like(x, float("nan"))
-    fused_mxfp4_experts_prefill(out, x, *shuffled, ids, weights)
-    assert torch.equal(out, expected)
+    run(out, x, *shuffled, ids, weights)
+    down = _triton_routes(x, *nano_tp1_experts, ids, weights)
+    assert torch.equal(out, down.sum(dim=1).bfloat16())
     # Replays read the routes of the current batch.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        fused_mxfp4_experts_prefill(out, x, *shuffled, ids, weights)
+        run(out, x, *shuffled, ids, weights)
     ids.copy_(ids.flip(0))
     weights.copy_(weights.flip(0))
     out.fill_(float("nan"))
     graph.replay()
-    _, down = _triton_experts(x, *nano_tp1_experts, ids, weights)
+    down = _triton_routes(x, *nano_tp1_experts, ids, weights)
     assert torch.equal(out, down.sum(dim=1).bfloat16())
 
 
