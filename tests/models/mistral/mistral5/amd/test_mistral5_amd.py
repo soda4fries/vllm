@@ -288,3 +288,25 @@ def test_exact_bf16_linear_matches_rocm_gemm(n, k, rows):
     actual = try_linear(x, weight)
     assert actual is not None
     assert torch.equal(actual, rocm_unquantized_gemm_impl(x, weight))
+
+
+@pytest.mark.parametrize(
+    ("n", "d", "rows"),
+    [(18432, 96, m) for m in (4, 16, 24, 32, 48, 64, *range(72, 129, 8))]
+    + [(9216, 48, 4)],
+)
+def test_exact_bf16_gdp_projections_match_rocm_gemm(n, d, rows):
+    """The fused GDP input projections must reproduce two separate
+    `rocm_unquantized_gemm_impl` calls bit for bit."""
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_gdp
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, 3072, device="cuda", dtype=torch.bfloat16)
+    qkv = torch.randn(n, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
+    decay = torch.randn(d, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
+    pair = try_gdp(x, qkv, decay)
+    assert pair is not None
+    assert torch.equal(pair[0], rocm_unquantized_gemm_impl(x, qkv))
+    assert torch.equal(pair[1], rocm_unquantized_gemm_impl(x, decay))

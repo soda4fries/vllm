@@ -274,7 +274,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             quant_config=None,
             prefix=f"{prefix}.o_proj",
         )
-        use_exact_bf16_gemms(vllm_config, self.o_proj)
+        # wqkv_gate and w_decay_beta are unquantized by construction.
+        self.exact_bf16_projections = use_exact_bf16_gemms(vllm_config, self.o_proj)
         self.conv1d = MergedColumnParallelLinear(
             self.conv_kernel_size, qkv_dims, bias=False, prefix=f"{prefix}.conv1d"
         )
@@ -638,14 +639,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         qkv_gate_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         del positions
-        if qkv_gate_input is None:
-            qkv_gate_input = hidden_states
-        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        if qkv_gate_input is None and self.exact_bf16_projections:
+            qkv_gate, gate_logits = torch.ops.vllm.mistral5_exact_bf16_gdp_projections(
+                hidden_states, self.wqkv_gate.weight, self.w_decay_beta.weight
+            )
+        else:
+            if qkv_gate_input is None:
+                qkv_gate_input = hidden_states
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+            gate_logits, _ = self.w_decay_beta(hidden_states)
         output_dim = self.output_dim // self.tp_size
         mixed_qkv, gate = qkv_gate.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, output_dim], dim=-1
         )
-        gate_logits, _ = self.w_decay_beta(hidden_states)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
         torch.ops.vllm.mistral5_amd_gdp_attention(
             mixed_qkv,
