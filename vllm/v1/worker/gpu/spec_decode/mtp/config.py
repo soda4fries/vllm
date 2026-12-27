@@ -36,6 +36,17 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
     def specialize(cls, spec: "SpeculativeConfig") -> type[SpeculatorConfig]:
         if not spec.use_multi_module_mtp():
             if (
+                envs.VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS
+                and spec.num_speculative_tokens == 3
+                and spec.draft_model_config is not None
+                and spec.draft_model_config.hf_config.model_type == "mistral_large5_mtp"
+                and current_platform.is_rocm()
+            ):
+                from vllm.platforms.rocm import on_gfx1201
+
+                if on_gfx1201():
+                    return _AdaptRowsMTPSpeculatorConfig
+            if (
                 envs.VLLM_MISTRAL_MTP_SUFFIX_ASSIST
                 and spec.num_speculative_tokens == 3
                 and spec.draft_model_config is not None
@@ -158,6 +169,13 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         if draft is None:
             return []
         return [getattr(draft.hf_config, "index_share_for_mtp_iteration", False)]
+
+
+class _AdaptRowsMTPSpeculatorConfig(MTPSpeculatorConfig):
+    speculator_class = (
+        "vllm.models.mistral.mistral_large5.amd.gfx1201_adapt_rows."
+        "AdaptRowsMTPSpeculator"
+    )
 
 
 _SUFFIX_MODULE = "vllm.v1.worker.gpu.spec_decode.mtp.suffix_speculator"

@@ -1,0 +1,127 @@
+served-model-name: nemochonk
+host: 127.0.0.1
+port: 28000
+tokenizer-mode: mistral
+config-format: mistral
+load-format: mistral
+reasoning-parser: mistral
+tool-call-parser: mistral
+enable-auto-tool-choice: true
+tensor-parallel-size: 2
+limit-mm-per-prompt:
+  image: 0
+max-model-len: 10240
+max-num-batched-tokens: 4096
+max-num-seqs: 4
+kv-cache-memory-bytes: 922746880
+gpu-memory-utilization: 0.95
+enable-prefix-caching: false
+max-logprobs: 0
+api-server-count: 1
+middleware: c1_admission.SingleRequest
+additional-config:
+  gfx1201_draft_vocab: profiles/vocab65536.json
+  ml5_dense:
+    tier: dense_mxfp8
+    gpu: gfx1201
+    backend: rdna_exact
+    gdp_layers:
+    - 16
+    - 18
+    - 19
+    - 20
+    - 21
+    - 23
+    - 24
+    - 25
+    - 26
+    - 28
+    - 29
+    - 30
+    - 31
+    - 33
+    - 34
+    - 35
+    - 37
+    - 38
+    - 39
+speculative-config:
+  method: mtp
+  num_speculative_tokens: 3
+  draft_lm_head_quantization: int4_per_group_32_asym
+  draft_sample_method: probabilistic
+  rejection_sample_method: standard
+compilation-config:
+  mode: 3
+  cudagraph_mode: FULL_DECODE_ONLY
+  inductor_compile_config:
+    deterministic: true
+  decode_cudagraph_capture_request_sizes:
+  - 1
+  - 2
+  - 3
+  - 4
+revision: 734979ee6f2e51b194a223139ce58b00f7a6dde2
+kv-cache-dtype: fp8_ds_mla
+quantization-config:
+  targets:
+    language_model.lm_head:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.16.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.18.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.19.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.20.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.21.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.23.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.24.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.25.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.26.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.28.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.29.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.30.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.31.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.33.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.34.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.35.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.37.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.38.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.39.self_attn.wqkv_gate:
+      weight: mxfp8
+      activation: null

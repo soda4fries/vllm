@@ -13,7 +13,7 @@ from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
-from .rdna import _use_decode_wmma, _wide_wmma
+from .rdna import _decode_panel, _use_decode_wmma, _wide_wmma
 from .rdna_flydsl import _load_bias, _raw_load_v4i32, _store
 from .rdna_wmma import _wmma_bf16
 
@@ -367,6 +367,8 @@ def bf16_linear(x, weight, bias=None, *, head=False):
     bk, stagger, waves_k = config
     if not _use_decode_wmma(m):
         return _wide_wmma(x, weight, None, bias, head, stagger, waves_k)
+    if bias is None and (panel := _decode_panel(weight, m)) is not None:
+        return panel(x)
     stride = weight.stride(0)
     span = (n - 1) * stride + k
     if stride < k or span >= 1 << 30:

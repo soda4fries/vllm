@@ -261,6 +261,18 @@ def _use_decode_wmma(m: int) -> bool:
     )
 
 
+def _decode_panel(weight: torch.Tensor, m: int):
+    """The gfx1201 decode copy of a TP2 projection, if one was attached at load."""
+    if (
+        envs.VLLM_ROCM_ML5_MIXED_MAX == "off"
+        and not envs.VLLM_ROCM_ML5_GFX1201_GDP_PANEL
+    ):
+        return None
+    from .rdna_panel_gfx1201 import lookup
+
+    return lookup(weight, m)
+
+
 def _wide_wmma(x, weight, scales, bias, head, stagger, splits):
     n, k = weight.shape
     m = x.numel() // k
@@ -489,6 +501,47 @@ def _wmma_rows(n: int, k: int, panel: bool) -> range:
 
 
 @torch.no_grad()
+def _prepare_gfx1201_gemv(layer: torch.nn.Module) -> None:
+    """Cover target and draft shards, including compact-prefill Q/KV views."""
+    fn = _flydsl_gemv()
+    if fn is None:
+        return
+    weight, scales = layer.weight, layer.weight_scale
+    bias = getattr(layer, "bias", None)
+    views = [(weight, scales, bias)]
+    if bias is not None:
+        views.append((weight, scales, None))
+    # Sparse MQA may call the op on separate Q and KV slices of a
+    # QKVParallelLinear instead of using the full projection.
+    if hasattr(layer, "num_heads") and hasattr(layer, "head_size"):
+        split = layer.num_heads * layer.head_size
+        if 0 < split < weight.shape[0]:
+            views.extend(
+                [
+                    (weight[:split], scales[:split], None),
+                    (weight[split:], scales[split:], None),
+                ]
+            )
+    for w, scale, b in views:
+        n, k = w.shape
+        if _fixed_wmma(n, k, False):
+            continue
+        x = w.new_zeros((8, k), dtype=torch.bfloat16)
+        # rdna_gemv caps FlyDSL at eight rows on gfx1201.
+        for m in range(1, 9):
+            if fn(x[:m], w, scale, b) is None:
+                break
+        else:
+            logger.info_once(
+                "R9700 MXFP8 GEMV warm-up complete M1-8, N=%d K=%d bias=%s",
+                n,
+                k,
+                None if b is None else b.dtype,
+                scope="process",
+            )
+
+
+@torch.no_grad()
 def _prepare_wmma(layer: torch.nn.Module) -> None:
     weight, scales = layer.weight, layer.weight_scale
     bias = getattr(layer, "bias", None)
@@ -667,6 +720,8 @@ def _rdna_mxfp8_linear(
         from .rdna_wmma import _select_config, flydsl_mxfp8_wmma
 
         if _use_decode_wmma(m):
+            if bias is None and (panel := _decode_panel(weight, m)) is not None:
+                return panel(x)
             y = flydsl_mxfp8_wmma(x, weight, scales, bias)
             if y is not None:
                 return y
@@ -819,6 +874,8 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
                 packed = tile.transpose(1, 2).contiguous().view_as(data)
                 layer.register_buffer(name, packed, persistent=False)
         _prepare_wmma(layer)
+        if _ON_GFX1201 and envs.VLLM_ROCM_ML5_GFX1201_JIT_WARMUP:
+            _prepare_gfx1201_gemv(layer)
         if (
             _ON_GFX1151
             and envs.VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL

@@ -559,6 +559,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self._all_gather_via_symm_mem:
             assert self.symm_mem_gather is not None
             return self.symm_mem_gather.all_gather(input_, dim)
+        if self.rdna_comm is not None and self.rdna_comm.can_gather:
+            out = self.rdna_comm.gather(input_, dim)
+            if out is not None:
+                return out
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
         # enabled (mirrors reduce_scatter); otherwise fall back to the
         # PyNccl/base-class all-gather. Sequence parallelism's

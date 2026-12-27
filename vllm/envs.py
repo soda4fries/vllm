@@ -176,9 +176,27 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_GFX1201_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN: bool = False
+    VLLM_ROCM_RDNA_MX4_W4A16: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
+    VLLM_ROCM_ML5_GFX1201_JIT_WARMUP: bool = False
+    VLLM_ROCM_ML5_GFX1201_MX8_WARMUP_ROWS: str = "off"
+    VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP: bool = False
+    VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP_48: bool = False
+    VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: bool = False
+    VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE: bool = False
+    VLLM_ROCM_ML5_GFX1201_GREEDY_GATHER: bool = False
+    VLLM_ROCM_ML5_GFX1201_DRAFT_ROWS: bool = False
+    VLLM_ROCM_ML5_GFX1201_DRAFT_OVERLAP: bool = False
+    VLLM_ROCM_ML5_GFX1201_FAST_GATHER: bool = False
+    VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE: bool = False
+    VLLM_ROCM_ML5_GFX1201_GREEDY_VERIFY: bool = False
+    VLLM_ROCM_ML5_GFX1201_DRAFT_WINNER: bool = False
+    VLLM_ROCM_ML5_GFX1201_GDP_PANEL: bool = False
+    VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS: bool = False
+    VLLM_ROCM_ML5_GFX1201_ADAPT_SAMPLED: bool = False
+    VLLM_ROCM_ML5_MIXED_MAX: str = "off"
     VLLM_ROCM_ML5_GFX950_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_TP1_H24_PIPELINE: bool = False
     VLLM_ROCM_GFX950_LARGE_AR: bool = False
@@ -211,7 +229,9 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_LOSSLESS_PACK: bool = False
+    VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: bool = False
     VLLM_ROCM_GFX1201_PACKED_HEAD: bool = False
+    VLLM_ROCM_GFX1201_CERTIFIED_HEAD: Literal["off", "flydsl", "triton"] = "off"
     VLLM_ROCM_MXFP8_WMMA: str = "auto"
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
@@ -1548,6 +1568,88 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL", "0").lower() in ("true", "1")
     ),
+    "VLLM_ROCM_ML5_GFX1201_JIT_WARMUP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_JIT_WARMUP", "0").lower() in ("true", "1")
+    ),
+    # Additional exact M values for gfx1201 packed GDP prefill (e.g. 49-128,512).
+    "VLLM_ROCM_ML5_GFX1201_MX8_WARMUP_ROWS": lambda: os.getenv(
+        "VLLM_ROCM_ML5_GFX1201_MX8_WARMUP_ROWS", "off"
+    ),
+    # Run ML5 routing and routed experts on a side stream beside the mixer on
+    # gfx1201 TP2 for batches of up to 32 rows. Same kernels and program order;
+    # only the event the experts wait for moves. Needs GPU_MAX_HW_QUEUES >= 2.
+    "VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    # Raise the row limit of VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP from 32 to 48, the
+    # widest batch the gfx1201 decode kernels take. Covers c16 with MTP2. No
+    # effect unless that switch is on.
+    "VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP_48": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP_48", "0").lower() in ("true", "1")
+    ),
+    # Eager RDNA MTP draft at up to 48 rows: one launch per RMSNorm and clamped
+    # ReLU^2 instead of seven to eleven aten launches, bit for bit.
+    "VLLM_ROCM_ML5_RDNA_DRAFT_EXACT": lambda: (
+        os.getenv("VLLM_ROCM_ML5_RDNA_DRAFT_EXACT", "0").lower() in ("true", "1")
+    ),
+    # gfx1201: run the exact FlyDSL router GEMM below 32 rows as well.
+    "VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2: when every request in a step is plain greedy, exchange each
+    # rank's best logit instead of all of them. Same tokens.
+    "VLLM_ROCM_ML5_GFX1201_GREEDY_GATHER": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_GREEDY_GATHER", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2, up to 48 rows: the first draft pass projects every row's key
+    # and value, then attends and routes only the row each request samples from.
+    # Needs VLLM_ROCM_ML5_RDNA_DRAFT_EXACT=1.
+    "VLLM_ROCM_ML5_GFX1201_DRAFT_ROWS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_DRAFT_ROWS", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2, up to 48 rows: run the MTP draft's routed experts beside its
+    # attention. Needs VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP=1 and two queues.
+    "VLLM_ROCM_ML5_GFX1201_DRAFT_OVERLAP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_DRAFT_OVERLAP", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2: run small all-gathers through the RDNA exchange kernel
+    # (VLLM_ROCM_RDNA_ALLREDUCE) instead of RCCL. Same bytes.
+    "VLLM_ROCM_ML5_GFX1201_FAST_GATHER": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_FAST_GATHER", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2: the RDNA exchange kernel sums the routed and shared expert outputs
+    # from where they are, without a launch that joins them first. Same bytes.
+    "VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2: verify an all-greedy step from the winner IDs alone, without
+    # full-width logits. Same tokens. Wants VLLM_ROCM_ML5_GFX1201_FAST_GATHER=1.
+    "VLLM_ROCM_ML5_GFX1201_GREEDY_VERIFY": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_GREEDY_VERIFY", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2 greedy drafts: exchange each rank's best proposal instead of its
+    # logits, and skip the scatter to the full vocabulary. Same draft IDs.
+    "VLLM_ROCM_ML5_GFX1201_DRAFT_WINNER": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_DRAFT_WINNER", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 dense tiers: decode the MXFP4 or MXFP8 GDP input projections from a copy
+    # in WMMA lane order, up to 16 rows. Same bits, about 0.5 GiB more per card.
+    "VLLM_ROCM_ML5_GFX1201_GDP_PANEL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_GDP_PANEL", "0").lower() in ("true", "1")
+    ),
+    # gfx1201 TP2: stop drafting a lone greedy ML5 MTP3 request when the drafts are
+    # weak, and verify 2 to 4 rows. The host reads the draft scores before the target.
+    "VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS", "0").lower() in ("true", "1")
+    ),
+    # With ADAPT_ROWS, also for sampled requests. The output distribution stays the
+    # same, but a seed gives another text than with four fixed rows.
+    "VLLM_ROCM_ML5_GFX1201_ADAPT_SAMPLED": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_ADAPT_SAMPLED", "0").lower() in ("true", "1")
+    ),
+    # Mixed only: round the dense matrices it keeps in MXFP8 or BF16 to a map in
+    # amd/dense_max.py, "off" or "mx6". Outputs change. Unqualified.
+    "VLLM_ROCM_ML5_MIXED_MAX": lambda: os.getenv("VLLM_ROCM_ML5_MIXED_MAX", "off"),
     "VLLM_ROCM_ML5_GFX950_GDP_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX950_GDP_PREFILL", "0").lower() in ("true", "1")
     ),
@@ -1568,6 +1670,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and dense-FFN down projections for decode rows (1 <= M <= 4).
     "VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN", "0").lower() in ("true", "1")
+    ),
+    # Run weight-only MXFP4 ML5 dense FFN W1/W2 on gfx1151/gfx1201 in the
+    # released RDNA MXFP8 kernel order (bit-equal on the dequantized weight).
+    "VLLM_ROCM_RDNA_MX4_W4A16": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_MX4_W4A16", "0").lower() in ("true", "1")
     ),
     # Enable optional R9700 dense BF16 projections during plain prefill.
     "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (
@@ -1712,10 +1819,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_LOSSLESS_PACK": lambda: (
         os.getenv("VLLM_ROCM_LOSSLESS_PACK", "0").lower() in ("true", "1")
     ),
+    # Shared Mixed MX8 dispatch reads this switch on both RDNA platforms.
+    "VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD", "0").lower() in ("true", "1")
+    ),
     # Pack only the 131072x3072 BF16 target lm_head on gfx1201 using lossless
     # bf16x12 decoded into the incumbent WMMA reduction order.
     "VLLM_ROCM_GFX1201_PACKED_HEAD": lambda: (
         os.getenv("VLLM_ROCM_GFX1201_PACKED_HEAD", "0").lower() in ("true", "1")
+    ),
+    # Experimental exact greedy projection over the verified TP2 head.
+    "VLLM_ROCM_GFX1201_CERTIFIED_HEAD": env_with_choices(
+        "VLLM_ROCM_GFX1201_CERTIFIED_HEAD", "off", ["off", "flydsl", "triton"]
     ),
     # Fixed reduction order for Mistral Large 5 TP2 on gfx1201.
     "VLLM_ROCM_RDNA_INVARIANT": lambda: (

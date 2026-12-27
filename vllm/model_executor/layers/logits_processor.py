@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -147,6 +148,17 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        if (cert := getattr(lm_head, "_gfx1201_certified", None)) is not None and (
+            out := cert.dispatch(self, hidden_states, embedding_bias)
+        ) is not None:
+            return out
+        if getattr(lm_head.quant_method, "fp32_logits", False):
+            logits = lm_head.quant_method.apply(
+                lm_head, hidden_states, bias=embedding_bias
+            )
+            if self.head_dtype != torch.float32 or logits.dtype != torch.float32:
+                raise ValueError("Expected FP32 target logits")
+            return logits
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
@@ -201,6 +213,16 @@ class LogitsProcessor(PluggableLayer):
         if skip_gather:
             return logits
 
+        if (winners := self._greedy_winners(lm_head, logits)) is not None:
+            return winners
+
+        if getattr(lm_head.quant_method, "fp32_logits", False):
+            if lm_head.tp_size > 1:
+                logits = tensor_model_parallel_all_gather(logits, dim=-1)
+            if logits.shape != (*hidden_states.shape[:-1], self.org_vocab_size):
+                raise ValueError("Expected full-vocabulary FP32 target logits")
+            return logits
+
         # Gather logits for TP
         if lm_head.tp_size > 1:
             logits = self._gather_logits(logits)
@@ -209,6 +231,29 @@ class LogitsProcessor(PluggableLayer):
         if logits is not None:
             logits = logits[..., : self.org_vocab_size]
         return logits
+
+    def _greedy_winners(
+        self, lm_head: VocabParallelEmbedding, local: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Rows with the gathered logits' argmax for an all-greedy gfx1201 step."""
+        if not envs.VLLM_ROCM_ML5_GFX1201_GREEDY_GATHER or lm_head.tp_size != 2:
+            return None
+        from vllm.models.mistral.mistral_large5.amd import rdna_decode
+
+        if (
+            not rdna_decode.GFX1201
+            or self.soft_cap is not None
+            or self.scale != 1.0
+            or 2 * local.shape[-1] != self.org_vocab_size
+        ):
+            return None
+        from vllm.models.mistral.mistral_large5.amd.gfx1201_greedy_gather import (
+            greedy_gather,
+        )
+
+        # Declines outside the runner's sample call, and there unless nothing
+        # but the argmax of each row is used.
+        return greedy_gather(local)
 
     def _mask_outside_vocab(
         self, logits: torch.Tensor, lm_head: VocabParallelEmbedding

@@ -524,6 +524,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self.state_dtype(self.model_config.dtype, self.cache_config)
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        if rdna_decode.GFX1201 and envs.VLLM_ROCM_ML5_GFX1201_JIT_WARMUP:
+            from .gfx1201_warmup import warm_conv
+
+            state, weight = self._conv_state_and_weight()
+            warm_conv(state, weight, self.num_spec)
+
     def get_prefill_chunk_alignment(self) -> int:
         # A split inside the 16-token GDP tile changes the recurrent state.
         if rdna_decode.INVARIANT and self.local_v_heads == 12:
@@ -990,6 +998,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         ):
             qkv_gate, gate_logits = torch.ops.vllm.ml5_gdp_projections(
                 hidden_states, self.wqkv_gate.weight, self.w_decay_beta.weight
+            )
+        elif qkv_gate_input is None and hasattr(
+            self.wqkv_gate.quant_method, "apply_with_decay"
+        ):
+            # Packed Mixed GDP input: decay/beta rows in the same launch.
+            qkv_gate, gate_logits = self.wqkv_gate.quant_method.apply_with_decay(
+                self.wqkv_gate, hidden_states, self.w_decay_beta
             )
         else:
             if qkv_gate_input is None:

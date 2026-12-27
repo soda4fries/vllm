@@ -1609,6 +1609,12 @@ def finalize_model_weights(
         )
 
         pack_target_head(model)
+        if envs.VLLM_ROCM_GFX1201_CERTIFIED_HEAD != "off":
+            from vllm.models.mistral.mistral_large5.amd.gfx1201_certified import (
+                register_packed,
+            )
+
+            register_packed(model)
 
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:

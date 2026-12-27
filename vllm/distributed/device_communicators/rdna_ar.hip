@@ -39,7 +39,12 @@ __device__ Vec sum(Vec a, Vec b) {
 }
 template <int Threads, int U>
 __global__ void exchange(Vec* out, const Vec* in, unsigned count, Slot* inbox,
-                         Slot* dest, State* s, int rank) {
+                         Slot* dest, State* s, int rank
+#ifdef VLLM_RDNA_AR_PAIR
+                         ,
+                         const Vec* rest, unsigned first
+#endif
+) {
   __shared__ unsigned ticket;
   unsigned tid = threadIdx.x;
   unsigned long long epoch = s->epoch + 1;
@@ -61,7 +66,11 @@ __global__ void exchange(Vec* out, const Vec* in, unsigned count, Slot* inbox,
     unsigned i = base + j * Threads;
     local[j] = Vec{};
     if (i < count) {
+#ifdef VLLM_RDNA_AR_PAIR
+      local[j] = i < first ? in[i] : rest[i - first];
+#else
       local[j] = in[i];
+#endif
       __builtin_nontemporal_store(local[j], tx.data + i);
     }
   }
@@ -109,11 +118,21 @@ extern "C" int regmem(void* p, void** gpu) {
   return hipHostGetDevicePointer(gpu, p, 0);
 }
 extern "C" int unreg(void* p) { return hipHostUnregister(p); }
+#ifdef VLLM_RDNA_AR_PAIR
+// Sums the `first` vectors at `in` and then the ones at `rest` into one buffer.
+extern "C" void launch_pair(Vec* out, const Vec* in, const Vec* rest,
+                            unsigned first, unsigned n, Slot* rx, Slot* tx,
+                            State* s, int rank, hipStream_t stream) {
+#define RUN(T, U)                                               \
+  exchange<T, U><<<(n + T * U - 1) / (T * U), T, 0, stream>>>(  \
+      out, in, n, rx, tx, s, rank, rest, first)
+#else
 extern "C" void launch(Vec* out, const Vec* in, unsigned n, Slot* rx, Slot* tx,
                        State* s, int rank, hipStream_t stream) {
 #define RUN(T, U)                                                             \
   exchange<T, U><<<(n + T * U - 1) / (T * U), T, 0, stream>>>(out, in, n, rx, \
                                                               tx, s, rank)
+#endif
   if (n <= 4096)
     RUN(128, 1);
   else if (n <= 16384)
@@ -121,6 +140,97 @@ extern "C" void launch(Vec* out, const Vec* in, unsigned n, Slot* rx, Slot* tx,
   else
     RUN(256, 4);
 }
+#ifdef VLLM_RDNA_AR_PAIR
+extern "C" void launch(Vec* out, const Vec* in, unsigned n, Slot* rx, Slot* tx,
+                       State* s, int rank, hipStream_t stream) {
+  launch_pair(out, in, in, n, n, rx, tx, s, rank, stream);
+}
+#endif
+
+#ifdef VLLM_RDNA_AR_GATHER
+// All-gather with the exchange above: same tickets, inboxes and check words. Each
+// row holds `width` vectors per rank, written side by side in rank order.
+template <int Threads, int U>
+__global__ void gather(Vec* out, const Vec* in, unsigned count, unsigned width,
+                       Slot* inbox, Slot* dest, State* s, int rank) {
+  __shared__ unsigned ticket;
+  unsigned tid = threadIdx.x;
+  unsigned long long epoch = s->epoch + 1;
+
+  auto &tx = dest[epoch & 1], &rx = inbox[epoch & 1];
+  if (tid == 0) {
+    if (!blockIdx.x)
+      __hip_atomic_store(&dest[0].wake, unsigned(epoch), __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    ticket = atomicInc(&s->next, gridDim.x - 1);
+  }
+  __syncthreads();
+  unsigned base = ticket * Threads * U + tid;
+  Vec local[U];
+#pragma unroll
+  for (int j = 0; j < U; j++) {
+    unsigned i = base + j * Threads;
+    local[j] = Vec{};
+    if (i < count) {
+      local[j] = in[i];
+      __builtin_nontemporal_store(local[j], tx.data + i);
+    }
+  }
+  asm volatile("s_wait_storecnt 0" ::: "memory");
+  __builtin_amdgcn_s_barrier();
+#pragma unroll
+  for (int j = 0; j < U; j++) {
+    unsigned i = base + j * Threads;
+    auto tag = checksum(local[j], epoch);
+    if (i < count && tid % 32 == 0)
+      __hip_atomic_store(tx.tag + i / 32, tag, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+#pragma unroll
+  for (int j = 0; j < U; j++) {
+    unsigned i = base + j * Threads;
+    if ((i & ~31u) < count) {
+      Vec peer;
+      for (unsigned spins = 0;; spins++) {
+        auto tag = __hip_atomic_load(rx.tag + i / 32, __ATOMIC_RELAXED,
+                                     __HIP_MEMORY_SCOPE_SYSTEM);
+        tag = __shfl(tag, 0);
+        peer = i < count ? *(volatile Vec*)(rx.data + i) : Vec{};
+        if (tag == checksum(peer, epoch)) break;
+        if (spins >= (1u << 24)) {
+          if (tid % 32 == 0)
+            printf("RDNA TP2 all-gather timeout rank %d epoch %llu stripe %u\n",
+                   rank, epoch, i / 32);
+          __builtin_trap();
+        }
+        __builtin_amdgcn_s_sleep(1);
+      }
+      if (i < count) {
+        Vec* row = out + i + i / width * width;
+        row[rank * width] = local[j];
+        row[(1 - rank) * width] = peer;
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0 && atomicInc(&s->done, gridDim.x - 1) == gridDim.x - 1)
+    s->epoch = epoch;
+}
+extern "C" void launch_gather(Vec* out, const Vec* in, unsigned n,
+                              unsigned width, Slot* rx, Slot* tx, State* s,
+                              int rank, hipStream_t stream) {
+#define GATHER(T, U)                                                       \
+  gather<T, U><<<(n + T * U - 1) / (T * U), T, 0, stream>>>(out, in, n,    \
+                                                            width, rx, tx, \
+                                                            s, rank)
+  if (n <= 4096)
+    GATHER(128, 1);
+  else if (n <= 16384)
+    GATHER(256, 2);
+  else
+    GATHER(256, 4);
+}
+#endif
 
 #ifdef VLLM_RDNA_AR_LARGE
 #include <cstddef>

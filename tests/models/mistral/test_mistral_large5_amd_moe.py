@@ -126,6 +126,7 @@ def test_shared_mlp_tp_shard_outputs_sum_to_dense(monkeypatch, tp):
         def __init__(self, weight):
             super().__init__()
             self.weight = weight
+            self.quant_method = None
 
         def forward(self, x):
             return x @ self.weight.T, None

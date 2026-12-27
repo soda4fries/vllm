@@ -341,7 +341,7 @@ class MistralLarge5DecoderLayer(nn.Module):
     def forward(
         self, positions: torch.Tensor, residual_streams: torch.Tensor
     ) -> torch.Tensor:
-        shortcut = local = None
+        shortcut = local = mark = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
@@ -353,6 +353,10 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             if self.mlp.overlap:
                 local = self.mlp.fork(shortcut)
+            elif self.mlp.late_overlap:
+                mark = self.mlp.mark(normed)
+                if not torch.compiler.is_compiling():
+                    mark.marked_shortcut_ptr = shortcut.data_ptr()
         else:
             normed = self.attention_wide_residual.read_normed(
                 residual_streams, self.input_layernorm
@@ -373,6 +377,8 @@ class MistralLarge5DecoderLayer(nn.Module):
         )
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
+            if mark is not None:
+                local = self.mlp.late_fork(shortcut, mark)
             routed, shared = self.mlp(ffn_input, shortcut, shortcut, local)
             update = routed + shared
         else:
@@ -769,6 +775,46 @@ def prepare_ml5_weights(
 _WIDE_PREFILL_MIN_ROWS = 256
 
 
+@torch.no_grad()
+def warmup_gfx1201(config, device):
+    """Prime prefill metadata and padded and unpadded routing on each TP rank."""
+    from itertools import product
+
+    from vllm.logger import init_logger
+    from vllm.v1.attention.backends.mla.indexer import (
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+    )
+
+    from .rdna_decode import _route, route
+
+    _BUILD_PREFILL_CHUNK_METADATA_KERNEL.warmup(config)
+    scale = getattr(config.model_config.hf_text_config, "routed_scaling_factor", 1.0)
+
+    # A contiguous TP shard can start off a 16-byte boundary, especially
+    # the bool padding mask at ceil(M / 2) on rank 1. Triton specializes
+    # each pointer independently. M itself only changes the launch grid.
+    def views(n, dtype, value=0):
+        buf = torch.full((n + 1,), value, dtype=dtype, device=device)
+        return buf[:-1], buf[1:]
+
+    scores = [s.view(1, 512) for s in views(512, torch.float32, 1)]
+    biases = views(512, torch.float32)
+    masks = (None, *views(1, torch.bool))
+    weights = views(10, torch.float32)
+    ids = views(10, torch.int32)
+    for x, bias, mask in product(scores, biases, masks):
+        # The normal wrapper always allocates aligned outputs. Use the
+        # same launcher directly for the three offset output combinations.
+        route(x, bias, mask, scale)
+        for w, i in ((0, 1), (1, 0), (1, 1)):
+            _route[(1,)](
+                x, bias, mask, weights[w], ids[i], scale, False, True, num_warps=1
+            )
+    init_logger(__name__).info(
+        "R9700 prefill metadata and route warm-up complete (48 pointer variants)"
+    )
+
+
 def _use_wide_prefill(vllm_config: VllmConfig) -> bool:
     if GFX1201:
         if (
@@ -820,6 +866,12 @@ class MistralLarge5ForCausalLM(
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        extra = vllm_config.additional_config
+        opts = extra.get("ml5_dense") if isinstance(extra, dict) else None
+        if opts is not None:
+            from .dense_screen import check_modules, configure
+
+            screen = configure(vllm_config, opts)
         self.model = MistralLarge5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -856,6 +908,9 @@ class MistralLarge5ForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._init_moe_metadata()
+        self._dense_targets = None
+        if opts is not None:
+            self._dense_targets = check_modules(self, screen)
 
     def _init_moe_metadata(self) -> None:
         self.expert_weights = []
@@ -988,12 +1043,21 @@ class MistralLarge5ForCausalLM(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         sublayer_blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
-        return prepare_ml5_weights(
-            self,
-            self.packed_modules_mapping,
-            weights,
-            lambda raw_name: map_ml5_weight_name(raw_name, sublayer_blocks),
-        )
+
+        def mapped(name):
+            return map_ml5_weight_name(name, sublayer_blocks)
+
+        if self._dense_targets:
+            from .dense_policy import audit_pairs
+
+            pairs = ((n, w) for raw, w in weights if (n := mapped(raw)) is not None)
+            return prepare_ml5_weights(
+                self,
+                self.packed_modules_mapping,
+                audit_pairs(pairs, self._dense_targets),
+                lambda name: name,
+            )
+        return prepare_ml5_weights(self, self.packed_modules_mapping, weights, mapped)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -1001,6 +1065,24 @@ class MistralLarge5ForCausalLM(
             self._prepare_weights(weights),
             mapper=self._packed_weights_mapper(),
         )
+
+    def process_weights_after_loading(self) -> None:
+        if (packed := getattr(self, "_dense_packed", None)) is not None:
+            packed.audit(self)
+        if GFX1201 and envs.VLLM_ROCM_ML5_GFX1201_JIT_WARMUP:
+            from vllm.config import get_current_vllm_config
+
+            cfg = get_current_vllm_config()
+            warmup_gfx1201(cfg, self.model.embed_tokens.weight.device)
+            if (
+                INVARIANT
+                and isinstance(cfg.additional_config, dict)
+                and cfg.additional_config.get("ml5_dense", {}).get("tier")
+                != "dense_mxfp4_mixed"
+            ):
+                from .gfx1201_warmup import warm_bf16
+
+                warm_bf16(self)
 
 
 @MULTIMODAL_REGISTRY.register_processor(

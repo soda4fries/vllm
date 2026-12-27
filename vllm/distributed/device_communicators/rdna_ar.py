@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from vllm import envs
 from vllm.distributed.device_communicators.custom_all_reduce import (
     CustomAllreduce,
     _all_ranks_true,
@@ -74,7 +75,7 @@ def _parse_int_env(name: str, default: int, lo: int, hi: int) -> int:
 
 
 @functools.cache
-def _library(large: bool = False):
+def _library(large: bool = False, gather: bool = False, pair: bool = False):
     from torch.utils.cpp_extension import ROCM_HOME
 
     source = Path(__file__).with_suffix(".hip")
@@ -89,6 +90,8 @@ def _library(large: bool = False):
                 "-fPIC",
                 "--offload-arch=gfx1201",
                 *(["-DVLLM_RDNA_AR_LARGE"] if large else []),
+                *(["-DVLLM_RDNA_AR_GATHER"] if gather else []),
+                *(["-DVLLM_RDNA_AR_PAIR"] if pair else []),
                 str(source),
                 "-o",
                 so,
@@ -101,6 +104,14 @@ def _library(large: bool = False):
     lib.launch.restype = None
     lib.regmem.argtypes = [p, ctypes.POINTER(p)]
     lib.unreg.argtypes = [p]
+    if gather:
+        u32 = ctypes.c_uint
+        lib.launch_gather.argtypes = [p, p, u32, u32, p, p, p, ctypes.c_int, p]
+        lib.launch_gather.restype = None
+    if pair:
+        u32 = ctypes.c_uint
+        lib.launch_pair.argtypes = [p, p, p, u32, u32, p, p, p, ctypes.c_int, p]
+        lib.launch_pair.restype = None
     if not large:
         return lib
 
@@ -146,7 +157,9 @@ class RdnaAllReduce:
     def __init__(self, group, mode):
         req_mode = _parse_large_mode(os.environ.get("VLLM_ROCM_RDNA_ALLREDUCE_LARGE"))
         large = mode == "push" and req_mode != 0
-        self.lib = lib = _library(large)
+        self.can_gather = envs.VLLM_ROCM_ML5_GFX1201_FAST_GATHER
+        self.can_pair = envs.VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE
+        self.lib = lib = _library(large, self.can_gather, self.can_pair)
         self.rank = rank = dist.get_rank(group)
         self.state = torch.zeros(16, device="cuda", dtype=torch.int32)
         size = lib.space()
@@ -345,6 +358,61 @@ class RdnaAllReduce:
             self.rank,
             torch.cuda.current_stream().cuda_stream,
         )
+        return y
+
+    def reduce_pair(self, x: torch.Tensor, rest: torch.Tensor) -> torch.Tensor | None:
+        """`reduce` of both inputs end to end, without a copy to join them first."""
+        size = x.nbytes + rest.nbytes
+        if (
+            not self.can_pair
+            or not 0 < size <= _SMALL_MAX_BYTES
+            or any(
+                t.dtype != torch.bfloat16
+                or not t.is_contiguous()
+                or t.nbytes % 16
+                or t.data_ptr() % 16
+                for t in (x, rest)
+            )
+        ):
+            return None
+        y = x.new_empty(size // 2)
+        self.lib.launch_pair(
+            y.data_ptr(),
+            x.data_ptr(),
+            rest.data_ptr(),
+            x.nbytes // 16,
+            size // 16,
+            self.bufs[self.rank],
+            self.bufs[1 - self.rank],
+            self.state.data_ptr(),
+            self.rank,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        return y
+
+    def gather(self, x: torch.Tensor, dim: int) -> torch.Tensor | None:
+        """Concatenate both ranks' `x` along its first or last dimension."""
+        dim %= x.ndim
+        if not self.can_gather or not x.is_contiguous() or dim not in (0, x.ndim - 1):
+            return None
+        rows = 1 if dim == 0 else x.shape[:-1].numel()
+        width = x.nbytes // rows if rows else 0
+        if not 0 < width <= _SMALL_MAX_BYTES or width % 16 or x.data_ptr() % 16:
+            return None
+        y = x.new_empty((*x.shape[:dim], 2 * x.shape[dim], *x.shape[dim + 1 :]))
+        step = _SMALL_MAX_BYTES // width
+        for row in range(0, rows, step):
+            self.lib.launch_gather(
+                y.data_ptr() + 2 * row * width,
+                x.data_ptr() + row * width,
+                min(step, rows - row) * width // 16,
+                width // 16,
+                self.bufs[self.rank],
+                self.bufs[1 - self.rank],
+                self.state.data_ptr(),
+                self.rank,
+                torch.cuda.current_stream().cuda_stream,
+            )
         return y
 
     def close(self):

@@ -74,6 +74,7 @@ from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import aux_stream
 
 MX_BLOCK = 32
 
@@ -461,6 +462,12 @@ class MistralMxfp4TritonExperts(TritonExperts):
         apply_router_weight_on_input,
     ):
         assert expert_map is None and not apply_router_weight_on_input
+        # Scratch comes from the lane that the mixer uses on the main stream.
+        # These experts ask for none, which is what makes the side stream safe.
+        if (
+            workspace13.numel() or workspace2.numel()
+        ) and torch.cuda.current_stream() == aux_stream():
+            raise RuntimeError("Side-stream experts must not use shared scratch")
         clamp = self.moe_config.activation_clamped_relu2_limit
         assert clamp is not None
         s1, s2 = self.w1_scale, self.w2_scale
@@ -486,6 +493,21 @@ class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
         weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
         return weight_key == kMxfp4Static and activation_key is None
+
+
+class SideStreamOutputNoDPEP(MoEPrepareAndFinalizeNoDPEPModular):
+    """Keep the expert sum of a side stream out of the shared workspace.
+
+    The mixer on the main stream takes its scratch from the same lane.
+    """
+
+    def allocate_fused_expert_output(
+        self, shape, dtype, device, weight_and_reduce_impl
+    ) -> torch.Tensor | None:
+        del weight_and_reduce_impl
+        if torch.cuda.current_stream() != aux_stream():
+            return None
+        return torch.empty(shape, dtype=dtype, device=device)
 
 
 class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
@@ -682,6 +704,16 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 replace_parameter(layer, "w2_weight", weight)
                 replace_parameter(layer, "w2_weight_scale", scale)
                 init_logger(__name__).info_once("Using gfx1201 K-major W2 zero-skip")
+        if (
+            GFX1201
+            and envs.VLLM_ROCM_ML5_GFX1201_JIT_WARMUP
+            and self.moe.moe_parallel_config.tp_size == 2
+            and self.moe.moe_backend == "auto"
+            and (e, h, i, self.moe.experts_per_token) == (512, 768, 2048, 10)
+        ):
+            from .gfx1201_warmup import warm_ar_experts
+
+            warm_ar_experts(layer, k_major=run_k_major is not None)
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:
@@ -693,8 +725,11 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 )
             elif run_k_major is not None:
                 experts.run_experts = run_k_major
+            side_stream = GFX1201 and envs.VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP
             self.moe_kernel = mk.FusedMoEKernel(
-                MoEPrepareAndFinalizeNoDPEPModular(),
+                SideStreamOutputNoDPEP()
+                if side_stream
+                else MoEPrepareAndFinalizeNoDPEPModular(),
                 experts,
             )
         layer._already_called_process_weights_after_loading = True

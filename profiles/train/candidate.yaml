@@ -1,0 +1,368 @@
+# Engineering checkout. Same rows as 0510. Null unsets an environment variable.
+candidate: engineering/r97
+base: 23bc5c3aa6dc92d6754781d136d4ee8af4467157
+vllm_tree: 419b64153890a42c5e8d11c82bc849410e9a43f9
+starts: 3
+parity:
+- natural
+- forced rejection
+status: 0510 TP2 c1 overlap VERIFIED on Released, late16 and Mixed. Later experiments remain off.
+release: e63f1fd760c3ad0786923bc0f691ec410c9d5b50
+image: docker.io/vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d
+model: /hf/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2
+sha256:
+  tools/check_r97_0510.py: a258a1174974e67f018e5bc81dcbd43dc246f3242872d952b7a3b824d90b67a4
+  tests/distributed/test_rdna_all_reduce.py: 12c287b35e38c4e2b2093f5a85ea827de9b8a27957de67fcf1d7b71795265418
+  tests/kernels/test_gfx1201_panel.py: 449b47602f86474afa6f1f8dcdc0595642a60c8837fe21d91f5656e7538a767c
+  vllm/config/vllm.py: 936a41626599a6d13e2e7a23a233903c2ea789c3e9bcf560c0b1fb956448e81a
+  vllm/model_executor/kernels/linear/mxfp8/rdna_panel_gfx1201.py: 47d21d8e7b392acadb91c95054d837750844648006c54929cd27b34c5e904f45
+  vllm/models/mistral/mistral_large5/amd/dense_max.py: 3c69869aa8189318dc7c86e01a08f23c13ccb476a5708ed5f5e8e79db562d7a6
+  vllm/models/mistral/mistral_large5/amd/gfx1201_adapt_rows.py: 65d55a429f708e5259a6f5c4ee8bd0fcd96873e199bdf1a7b83ad5202e7e0e6a
+  vllm/v1/worker/gpu/spec_decode/mtp/config.py: 63df129103add0753f42d5b743795222c7c14e83ea91dcd6065114e9e5dec02f
+  vllm/v1/worker/gpu/spec_decode/utils.py: 37c548d18ba0b713bcf5830d99f14bab904907b44b0480256085bfc113846f2b
+  tests/models/mistral/test_mistral_large5_amd_moe.py: 1579735dd7bbc87faea4a697f8a157060650beb3ecc4ff02871aeced3bf39f4a
+  vllm/models/mistral/mistral_large5/amd/gfx1201_overlap.py: a474a63404c7e52f4bda6ee2439dbaaf1e4b864a8ca8bdf1eca36e807dc6eebc
+  profiles/released-burst.yaml: 29941e37f3a9de7d0867c6b23c765ee677004c81677a34972718a8902fc62b32
+  profiles/vocab65536.json: 1604bb31e7b85c5962e4d9ba65298100b7e07f9f010b82d438656d8958be0b25
+  m4/admission.py: 9ef818c8744dba69f1a2450f6e481af4e04e83362d84b8aae33ae080116305b9
+  profiles/rc/r97-released-20261222.yaml: a0a7716b0787e25b1aaa2d26b3a1f59f6546ae4e3ede2a3f3eee119ff0d6a48d
+  vllm/envs.py: fc482a8e25151f96465c5bb4584c0feb7824a7fce9035a669a8363f599627f0b
+  tools/check_r97_startup.py: 8916572e8425960db5ebe86cd325c5762889c98425c2bb508f83c9952cba9c73
+  tools/check_r97_warmup.py: 107d5419b37812c213ebf1a491e7bade44e63bdefdd95e88dd0d9d422f0223e8
+  vllm/models/mistral/mistral_large5/amd/gfx1201_warmup.py: 09f71f7f413893e36d77acc048676c55fb13edda5bd75137e8945ab5cc3013ef
+  vllm/models/mistral/mistral_large5/amd/mxfp4_routed_experts.py: 49067b7ec1b1f435cc3da2af96ba7bba9e6ba48117c4ba177fdfad895aba14f7
+  vllm/models/mistral/mistral_large5/amd/rdna_mxfp4_wmma.py: db7fba208d7357301ad7c9591c02d3ffabfbbc40b890f0096784c509e67bed2a
+  vllm/models/mistral/mistral_large5/amd/rdna_mxfp4_zskip_gfx1201.py: 41da3f4a982598bae9f910b2f9cacd1b75c3cb23291d24572b9fe2d08a2ee594
+  vllm/model_executor/kernels/linear/mxfp8/rdna_flydsl.py: 385a428c88103b4763100f26461610dcdca7daaf0f10ebf349393a63904dee90
+  vllm/models/mistral/mistral_large5/amd/gdp.py: c4603fe19494781e7adbc8a652799a37ab61f5ffa083e52b09d4e9937694b36a
+  vllm/model_executor/kernels/linear/mxfp8/rdna_bf16_wmma.py: b71fb02d5544da6f54d7798acc40b1cdfb2cf596d799c2afa48f43d2a7f63efd
+  vllm/model_executor/layers/mamba/ops/causal_conv1d.py: 9c40d11d0a85bde23bb30a6a1a99e765851ca67d0e6252200afa0cc24333dc62
+  profiles/late16.yaml: ebdd32ccfee25f113199b20eae57ca64ed225568c520324d2b4b31386d7cfcfc
+  profiles/late16-a4.yaml: 0e088a59e4ba54713d95fbb5fa1b86d75ba7414c19274d3811141f5b5a5820be
+  profiles/late16-a8.yaml: 875b73b0194b9206ec7a5ee0bb3d60f1c5770d712159532cbcd75c991bc0075d
+  profiles/late16-prob.yaml: 0f2ccfdfbd19f0ef7b7fe36fbacded69da026f519f88c7da4d5f9d51cf580fdd
+  profiles/c8-warm.yaml: a1b0ee19f3cbfd66e76a0a90ce773839673e5f4d4a9ad5afb0d3de45db7c6725
+  vllm/models/mistral/mistral_large5/amd/model.py: 6d06f9dde8bc6585b8c662b96cad211e2d763f372f07bd83889baeaeba65d037
+  vllm/models/mistral/mistral_large5/amd/rdna_decode.py: 07de44cf3066e0b08cffc76bf25d9ba6c680fe3daea506445eb8540b9031e21b
+  vllm/v1/attention/backends/mla/indexer.py: 5a013a6a5792651df10a3aea49d21be268db28c150c5e1b8cea21a2edc07530d
+  vllm/model_executor/kernels/linear/mxfp8/rdna_mx8_exact.py: 3fb7e95b067c37e464b10f662cb606ee343616b8418bea763dd99f7667c16b5c
+  vllm/model_executor/kernels/linear/mxfp8/rdna.py: a2198227e54f5033993d28aa45010ba0c652558d82f74fc193a2b9cdae07af4f
+  profiles/released.yaml: 78a826f792ca7770c2b9e1e70e27aad759a375bea8dd81ee46c1da0c52d4a4e9
+  profiles/mixed.yaml: f555e2065e1a8b525948f19d8f4e0c9e34dc503e778370bed3989c4bbee8ba03
+  profiles/mixed-burst.yaml: b380ff3343fef1aa61655d8a4c380dae1c86642a8ce6f57c6b462ccb89a6c0ff
+  profiles/MIXED-SWEEP.md: e11c9b5a8e13df10505c42249ec9c7cffce1712ed94226f83c24ebbdb671cf84
+  vllm/models/mistral/mistral_large5/amd/dense_mx8.py: 901689fcae440a8f78bf44bb0d9b2309d2b5566243fb25fe33b4ee2c566a42bc
+  vllm/model_executor/kernels/linear/mxfp8/rdna_mx4_dense.py: cc556269bc219a574254825de03ba12532be9a4355d0e15311dc76640ed1ca7b
+  vllm/model_executor/kernels/linear/mxfp4/rdna_mx4_exact.py: c3f0d9bd2bd71c673827044b697dcd85862b805a0c3cbf977c1db29c8fde1485
+  profiles/c1_admission.py: dcc2093ce51e81936461cace97775953ad0cb1ba12c2d3a63b160f9953647175
+  profiles/profile.env: 43a4411ff29f03f6ec7c62993bc6832347daa7b9f0932ea13a2930838dad1d17
+  profiles/train/render.py: 1dec4570688b2450e4c88a2305e1cc4808b51fae0dfe3ace42b0215f27a717c6
+  vllm/models/mistral/mistral_large5/amd/dense_mixed.py: 6912ccedb9a74714189d771d38e900c9e051887dd5a6e549d12c53c7d0c8be48
+  vllm/models/mistral/mistral_large5/amd/gfx950_gdp_fused.py: 3d8dd12d0851d68c5ddc2376bbbadf88410e2541575797db0378a171f7505d1c
+  tests/models/mistral/test_mistral_large5_amd_moe_overlap.py: 7f0119cb595a89efbcc322cfd9b24b7525bee91766b8b4d7472b638e074d95dd
+  vllm/models/mistral/mistral_large5/amd/gfx1201_mx8.py: 858e4edee852fe32c1c8490b25d127dcc8e7111581dd2b8899d9aefd6a24ab2b
+  vllm/models/mistral/mistral_large5/amd/moe.py: 4c1af933f00068ecc8cacf8c925b22a7b39a6aa7f9eac67d5cc03af6f6f9931c
+  vllm/models/mistral/mistral_large5/amd/gfx1201_mx8_kernel.py: d34467531ae0921f2ea6bd6d9a24e8bb6450f4c17eac3de4938bc7b828069b84
+  tests/kernels/test_gfx1201_router.py: e20bc6f198585775305580e69e9c644708a6eb7ff633e9a029979d4f9deb2653
+  tests/models/mistral/test_gfx1201_certified.py: 8ba6bab2e01d3f820db27e3f2ecc5cd0e506d0d4c4fe2b13826674274a5b2d79
+  tests/models/mistral/test_mistral_large5_amd_greedy_gather.py: b2db81cf1ab462656ad53d8f50cb5770e79f19a0af48820f8b9d7cbc8ccc2c95
+  tests/models/mistral/test_mistral_large5_amd_rdna_fallbacks.py: ac9fbb575e587bda442adc7e31d8f4b2514bbac0a6ca42a5816b857bd69db695
+  vllm/distributed/device_communicators/cuda_communicator.py: 991dc4cc1a2b28e12631bc8c8e44a9467816e66522204b151a54087887362812
+  vllm/distributed/device_communicators/rdna_ar.hip: 4baafa8fc2e7deb7dca914e4c55e3cc19f9855ddd8cb8255f8c6d4ca6bb2cd65
+  vllm/distributed/device_communicators/rdna_ar.py: df8a5d0d9f9414a6f13afd1a4b84ff327778f40e8cf269241330db19a08a1c57
+  vllm/model_executor/layers/fused_moe/router/rocm_fp32_router_gemm.py: 88835d250740e33ac7d84ccc0cb4de893a27efd1df92383738d98777de228f6d
+  vllm/model_executor/layers/logits_processor.py: 3e41857eade535b6833a3d43034355e9879f8791a693fac907ae004b94d88ded
+  vllm/models/mistral/mistral_large5/amd/gfx1201_certified.py: 9f7677d1de56c63fb2752aa2f0891138f53cb8e705b56551af6f79db0759369f
+  vllm/models/mistral/mistral_large5/amd/gfx1201_draft.py: 06a343b0126aaa268f781b9b00dd4a3ae35d41c100e5ce377a2d03a60545ff63
+  vllm/models/mistral/mistral_large5/amd/gfx1201_greedy_gather.py: 9bb0912dd49bbea2eab2a17c7eee30eb814e4e640c8928487a03b74ee0454672
+  vllm/models/mistral/mistral_large5/amd/mlp.py: e6674ab3859d653f769d08507a29ab1cf1f1c1ff4245f12293fefdd9a301c016
+  vllm/models/mistral/mistral_large5/amd/mtp.py: cd2b7d590561981e439fe81accc7ff367c27b6fa6fc6f17d1d61174b8d18ecf9
+  vllm/models/mistral/mistral_large5/amd/rdna_draft_exact.py: e39fe2c4bfc6b7166c6c17bae32d9851d33bcc4f07b372de56aaccf6bb1fbeb6
+  vllm/models/mistral/mistral_large5/amd/sparse_mqa.py: 17dea1090eba5e30ae5d7fdeca545acc8b26547cae5808984cdbe98ac41fc67a
+  vllm/models/mistral/mistral_large5/amd/sparse_mqa_triton.py: 765fbbebb8230abb8402bb2c4bd6c439c61c5acb06cbe95c2d00e7f44007d1c8
+  vllm/v1/worker/gpu/model_runner.py: 98fec4f004580dfcd8f17506162ac0c358c48b87c263ea6a4ad674488e294984
+extensions:
+  vllm/_C_stable_libtorch.abi3.so: 9cce0e83c1c0f7d74dff1268528554a0ffb5a39b08a7c823ec931ae72b8d6ee6
+  vllm/_moe_C_stable_libtorch.abi3.so: 6c8a6a864823a330ce5d25a407c19b23842d196ba09ed95b418a80653be7857f
+  vllm/_rocm_C.abi3.so: 696747a5cd2fa5c94a0c39c36ca92936d6e5bbbd8003bfcbb51e68cdda6a514f
+  vllm/cumem_allocator.abi3.so: a68b1c7c6e6252d9542a440604e704a8a105c0de36c0d3bf6521e1c0ac721a5b
+  vllm/fs_io_C.abi3.so: 747a9f281005d4599a4ec14ea6a0b0e067a462711d945ae5f42e047e78fb07dd
+  vllm/spinloop.abi3.so: 1f43d44c3a614127ea0fa937f13293ee3e46bb3956c347beea9a9ce1e1bb5b44
+env:
+  VLLM_ROCM_ML5_MIXED_MAX: 'off'
+  VLLM_ROCM_ML5_GFX1201_GREEDY_VERIFY: '0'
+  VLLM_ROCM_ML5_GFX1201_ADAPT_SAMPLED: '0'
+  VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS: '0'
+  VLLM_ROCM_ML5_GFX1201_GDP_PANEL: '0'
+  VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE: '0'
+  VLLM_ROCM_ML5_WIDE_PREFILL: '0'
+  VLLM_ROCM_ML5_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_INDEXER_PREFILL: 'off'
+  VLLM_MISTRAL_GFX1151_W2_ZSKIP: '0'
+  VLLM_ROCM_RDNA_INVARIANT: '1'
+  VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: '0'
+  VLLM_ROCM_RDNA_ALLREDUCE_LARGE: null
+  VLLM_MISTRAL_WIDE_RES_FLYDSL: '0'
+  VLLM_MISTRAL_BF16_FLYDSL: '0'
+  VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: '0'
+  VLLM_ROCM_ML5_OVERLAP_64: '0'
+  VLLM_MISTRAL_GFX950_MOE_PREFILL: 'off'
+  VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: '0'
+  VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: '0'
+  VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: '0'
+  VLLM_ROCM_ML5_INDEXER_ALL_FIT: '0'
+  VLLM_ROCM_RDNA_SORTED_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: '0'
+  VLLM_ROCM_ML5_GFX950_GDP_PREFILL: '0'
+  VLLM_ROCM_ML5_OVERLAP_128: '0'
+  VLLM_ROCM_GFX950_LARGE_AR: '0'
+  VLLM_ROCM_ML5_MTP1_WARMUP_64: '0'
+  VLLM_MISTRAL_GFX1201_W2_ZSKIP: '1'
+  VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: '0'
+  VLLM_ROCM_ML5_PREFILL_OVERLAP: '0'
+  VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: null
+  VLLM_MISTRAL_MTP_SUFFIX_ASSIST: '0'
+  VLLM_ROCM_ML5_TP1_H24_PIPELINE: '0'
+  VLLM_ROCM_ML5_TP1_ROUTE_UP: '0'
+  VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN: null
+  VLLM_ROCM_GFX1201_PACKED_HEAD: '0'
+  NC48_STRIX_GDP_WARMUP: '0'
+  NC48_R9700_DRAFT_VOCAB: profiles/vocab65536.json
+  NC48_R9700_MTP_DEPTH: '2'
+  GPU_MAX_HW_QUEUES: '1'
+  VLLM_ROCM_RDNA_ALLREDUCE: auto
+  VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: '1'
+  VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: '134217728'
+  VLLM_BATCH_INVARIANT: null
+  SPT_NOENV: '1'
+  HIP_FORCE_DEV_KERNARG: '1'
+  VLLM_ROCM_LOSSLESS_PACK: '0'
+  VLLM_SKIP_P2P_CHECK: '1'
+  VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: '256'
+  VLLM_ROCM_USE_AITER: '0'
+  VLLM_DISABLE_COMPILE_CACHE: '1'
+  VLLM_NO_USAGE_STATS: '1'
+  HF_HUB_OFFLINE: '1'
+  PYTORCH_HIP_ALLOC_CONF: expandable_segments:True
+  ROCPROFILER_REGISTER_ENABLED: '0'
+  VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: null
+  VLLM_TRITON_FORCE_FIRST_CONFIG: null
+  DEBUG_HIP_FORCE_GRAPH_QUEUES: null
+  VLLM_ROCM_GFX1201_CERTIFIED_HEAD: 'off'
+  VLLM_ROCM_RDNA_MX4_W4A16: '0'
+  A4_WARM_ALL: '0'
+  A4_TRACE: 'off'
+  A4_OVERLAP: 'off'
+  A4_RESIDUAL: 'off'
+  VLLM_RELOAD_MODE: null
+  VLLM_ROCM_ML5_GFX1151_CERTIFIED_HEAD: '0'
+  VLLM_ROCM_ML5_GFX1201_JIT_WARMUP: '1'
+  VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP: null
+  VLLM_ROCM_ML5_GFX1201_MX8_WARMUP_ROWS: null
+  VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP_48: '0'
+  VLLM_ROCM_ML5_RDNA_DRAFT_EXACT: '0'
+  VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE: '0'
+  VLLM_ROCM_ML5_GFX1201_GREEDY_GATHER: '0'
+  VLLM_ROCM_ML5_GFX1201_DRAFT_ROWS: '0'
+  VLLM_ROCM_ML5_GFX1201_DRAFT_OVERLAP: '0'
+  VLLM_ROCM_ML5_GFX1201_FAST_GATHER: '0'
+  VLLM_ROCM_ML5_GFX1201_DRAFT_WINNER: '0'
+rows:
+  burst-c8:
+    config: profiles/released-burst.yaml
+    tp: 2
+    concurrency: 8
+    mtp: 2
+    env: {}
+    extra_args:
+    - --no-enable-prefix-caching
+  mixed-burst-c8:
+    config: profiles/mixed-burst.yaml
+    tp: 2
+    concurrency: 8
+    mtp: 2
+    env:
+      VLLM_RELOAD_MODE: layerwise
+    extra_args:
+    - --no-enable-prefix-caching
+  burst-c16:
+    config: profiles/released-burst.yaml
+    tp: 2
+    concurrency: 16
+    mtp: 2
+    env: {}
+    extra_args:
+    - --no-enable-prefix-caching
+  mixed-burst-c16:
+    config: profiles/mixed-burst.yaml
+    tp: 2
+    concurrency: 16
+    mtp: 2
+    env:
+      VLLM_RELOAD_MODE: layerwise
+    extra_args:
+    - --no-enable-prefix-caching
+  released-c1:
+    config: profiles/released.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    prompts: 30
+    output_tokens: 256
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+  mixed-c1:
+    config: profiles/mixed.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    prompts: 30
+    output_tokens: 256
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+      VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP: '1'
+      GPU_MAX_HW_QUEUES: '2'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    workload: real-30
+  mixed-c1-off:
+    config: profiles/mixed.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    prompts: 30
+    output_tokens: 256
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    workload: real-30
+  mixed-c1-weighted-off:
+    config: profiles/mixed.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    workload: BetterBench 0.6.1 weighted
+  mixed-c1-weighted:
+    config: profiles/mixed.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+      VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP: '1'
+      GPU_MAX_HW_QUEUES: '2'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    workload: BetterBench 0.6.1 weighted
+  released-c1-q2:
+    config: profiles/released.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    prompts: 30
+    output_tokens: 256
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+      VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP: '1'
+      GPU_MAX_HW_QUEUES: '2'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    candidate_only: true
+  late16-c1:
+    config: profiles/late16-prob.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    prompts: 30
+    output_tokens: 256
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+      VLLM_ROCM_ML5_GFX1201_MX8_WARMUP_ROWS: 49-224,371,374,377,395,406,506,512-544,640,1754,1879,1915,2310
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    candidate_only: true
+  late16-c1-q2:
+    config: profiles/late16-prob.yaml
+    tp: 2
+    concurrency: 1
+    mtp: 3
+    prompts: 30
+    output_tokens: 256
+    env:
+      NC48_R9700_MTP_DEPTH: '3'
+      VLLM_RELOAD_MODE: layerwise
+      VLLM_ROCM_RDNA_ALLREDUCE: shm
+      VLLM_ROCM_GFX1201_PACKED_HEAD: '1'
+      PYTHONSAFEPATH: '1'
+      VLLM_ROCM_ML5_GFX1201_MX8_WARMUP_ROWS: 49-224,371,374,377,395,406,506,512-544,640,1754,1879,1915,2310
+      VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP: '1'
+      GPU_MAX_HW_QUEUES: '2'
+    extra_args:
+    - --no-enable-prefix-caching
+    pythonpath:
+    - profiles
+    candidate_only: true
+source_0510_trunk: 838181360abdeb6c12fefde3c567912ec9454fc4
+runtime_commit: 56d3d22da0893fcfbd26a8053f83a72e7e4b9909
+verification:
+  source: be1933e71c4b4e68e8afd48b60cf62b30383071d
+  report: quant/d56-r97-queue/VERIFY.md
+  report_sha256: 140c8948b575ce0022fc8fe1892ab76adfdf3f259c1f027610ac8b5d1d4082c1
+  verdict: VERIFIED WITH CAVEAT
+  required:
+  - bench/proof.py buffer audit and jitter with negative controls on both ranks
+  - compare 19 Mixed kernels and residual output order per rank against 1750
+  - 142/142 hidden and state comparisons on both ranks
+  - natural and forced parity, no post-ready JIT
+  - 3 fresh starts per arm

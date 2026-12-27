@@ -15,10 +15,12 @@ from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, RoutedScaleMode
@@ -55,6 +57,8 @@ from vllm.utils.torch_utils import (
     aux_stream,
     direct_register_custom_op,
 )
+
+logger = init_logger(__name__)
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -289,6 +293,51 @@ def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Ten
     return result
 
 
+def _mark(normed: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    """Record the fork point: everything the shortcut needs is on this stream.
+
+    Only reads the mixer input. Declaring it mutated would cut the fused
+    indexer norm off from the unrounded FP32 value it takes in this kernel.
+    The empty result keeps the op alive and ahead of the fork.
+    """
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if _use_side_stream(normed.shape[0], moe.overlap_max_rows):
+        moe.start.record()
+    return normed.new_empty((1,))
+
+
+def _late_fork(
+    shortcut: torch.Tensor, mark: torch.Tensor, latent: int, name: LayerNameType
+) -> torch.Tensor:
+    """Capture the experts in their original position, ahead of the join."""
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if not _use_side_stream(shortcut.shape[0], moe.overlap_max_rows):
+        return moe.local_route(shortcut, shortcut)
+    # Inductor may copy a misaligned input at the consumer graph boundary.
+    # Re-record the same event on main after such a copy, before the only
+    # side wait. The address check runs at capture, never on graph replay.
+    if not hasattr(mark, "marked_shortcut_ptr"):
+        raise RuntimeError("ML5 overlap requires a verified shortcut producer")
+    if shortcut.data_ptr() != mark.marked_shortcut_ptr:
+        moe.start.record()
+    with torch.cuda.stream(moe.side):
+        moe.start.wait()
+        result = moe.local_route(shortcut, shortcut)
+        moe.done.record()
+    shortcut.record_stream(moe.side)
+    return result
+
+
+def _late_join_inplace(
+    local: torch.Tensor, shared: torch.Tensor, name: LayerNameType
+) -> None:
+    # Declare local mutated to order its consumers after the side-stream wait.
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if _use_side_stream(local.shape[0], moe.overlap_max_rows):
+        moe.done.wait()
+        local.record_stream(torch.cuda.current_stream())
+
+
 def _fork_fake(
     shortcut: torch.Tensor, latent: int, name: LayerNameType
 ) -> torch.Tensor:
@@ -333,7 +382,41 @@ def _join_inplace(
     local.record_stream(torch.cuda.current_stream())
 
 
+def _reduce_pair(routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+    comm = get_tp_group().device_communicator
+    if comm is not None and comm.rdna_comm is not None:
+        merged = comm.rdna_comm.reduce_pair(routed, shared)
+        if merged is not None:
+            return merged
+    return tensor_model_parallel_all_reduce(
+        torch.cat((routed.flatten(), shared.flatten()))
+    )
+
+
+direct_register_custom_op(
+    op_name="ml5_reduce_pair",
+    op_func=_reduce_pair,
+    fake_impl=lambda routed, shared: routed.new_empty(
+        (routed.numel() + shared.numel(),)
+    ),
+)
 direct_register_custom_op(op_name="ml5_fork", op_func=_fork, fake_impl=_fork_fake)
+direct_register_custom_op(
+    op_name="ml5_mark",
+    op_func=_mark,
+    fake_impl=lambda normed, name: normed.new_empty((1,)),
+)
+direct_register_custom_op(
+    op_name="ml5_late_fork",
+    op_func=_late_fork,
+    fake_impl=lambda shortcut, mark, latent, name: _fork_fake(shortcut, latent, name),
+)
+direct_register_custom_op(
+    op_name="ml5_late_join_inplace",
+    op_func=_late_join_inplace,
+    mutates_args=["local"],
+    fake_impl=lambda local, shared, name: None,
+)
 direct_register_custom_op(
     op_name="ml5_prefill_shared_reduce",
     op_func=_prefill_shared_reduce,
@@ -490,6 +573,47 @@ class MistralLatentMoE(nn.Module):
             and parallel.world_size_across_dp == 2
             and parallel.prefill_context_parallel_size == 1
         )
+        side_experts = (
+            rdna_decode.GFX1201
+            and envs.VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP
+            and has_shortcut
+            and not parallel.use_ubatching
+            and parallel.world_size_across_dp == 2
+            and parallel.prefill_context_parallel_size == 1
+            # Main issues the mixer o_proj reduction, then the merged MoE
+            # exchange after the join. The side stream has no collectives.
+            and self.merge_reductions
+            # BF16 experts reduce into the workspace lane that the mixer uses.
+            and not isinstance(
+                self.experts.routed_experts.quant_method, UnquantizedFusedMoEMethod
+            )
+        )
+        self.late_overlap = side_experts and uses_wide_residual
+        # The eager MTP draft forks directly. No compiled program to preserve.
+        self.draft_overlap = (
+            side_experts
+            and not uses_wide_residual
+            and envs.VLLM_ROCM_ML5_GFX1201_DRAFT_OVERLAP
+        )
+        if self.draft_overlap:
+            self.overlap_max_rows = rdna_decode.MAX_DECODE_TOKENS
+            self.side = aux_stream()
+            self.start = torch.cuda.Event()
+            self.done = torch.cuda.Event()
+            logger.info_once("gfx1201 ML5 draft experts replay beside its attention")
+        if self.late_overlap:
+            # Rows 33-48 run the same expert kernels as rows 17-32. Wider
+            # batches take the prefill kernels and stay on the main stream.
+            self.overlap_max_rows = (
+                rdna_decode.MAX_DECODE_TOKENS
+                if envs.VLLM_ROCM_ML5_GFX1201_MOE_OVERLAP_48
+                else 32
+            )
+            self._register_side_stream(vllm_config, prefix)
+            logger.info_once(
+                "gfx1201 ML5 routed experts replay beside the mixer for up to %d rows",
+                self.overlap_max_rows,
+            )
         if self.overlap:
             self.overlap_max_rows = (
                 64
@@ -504,14 +628,7 @@ class MistralLatentMoE(nn.Module):
                 and vllm_config.num_scheduled_spec_tokens == 1
             ):
                 self.overlap_max_rows = 128
-            self.name = prefix
-            layers = vllm_config.compilation_config.static_forward_context
-            if prefix in layers:
-                raise ValueError(f"Duplicate layer name: {prefix}")
-            layers[prefix] = self
-            self.side = aux_stream()
-            self.start = torch.cuda.Event()
-            self.done = torch.cuda.Event()
+            self._register_side_stream(vllm_config, prefix)
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
@@ -520,6 +637,31 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results
             and not (self.merge_reductions or self.prefill_overlap),
+        )
+
+    def _register_side_stream(self, vllm_config: VllmConfig, prefix: str) -> None:
+        if self.late_overlap:
+            from .gfx1201_overlap import ShortcutOrder
+
+            options = vllm_config.compilation_config.inductor_compile_config
+            check = options.setdefault("_post_fusion_custom_pass", ShortcutOrder())
+            if not isinstance(check, ShortcutOrder):
+                raise RuntimeError("ML5 overlap requires its post-fusion order check")
+        self.name = prefix
+        layers = vllm_config.compilation_config.static_forward_context
+        if prefix in layers:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        layers[prefix] = self
+        self.side = aux_stream()
+        self.start = torch.cuda.Event()
+        self.done = torch.cuda.Event()
+
+    def mark(self, normed: torch.Tensor) -> torch.Tensor:
+        return torch.ops.vllm.ml5_mark(normed, _encode_layer_name(self.name))
+
+    def late_fork(self, shortcut: torch.Tensor, mark: torch.Tensor) -> torch.Tensor:
+        return torch.ops.vllm.ml5_late_fork(
+            shortcut, mark, self.latent_size, _encode_layer_name(self.name)
         )
 
     def local_route(
@@ -540,6 +682,20 @@ class MistralLatentMoE(nn.Module):
             shortcut, self.latent_size, _encode_layer_name(self.name)
         )
 
+    def draft_fork(self, shortcut: torch.Tensor) -> torch.Tensor | None:
+        """Start the draft's routed experts, or None to run them in place."""
+        if not self.draft_overlap or not _use_side_stream(
+            shortcut.shape[0], self.overlap_max_rows
+        ):
+            return None
+        self.start.record()
+        with torch.cuda.stream(self.side):
+            self.start.wait()
+            local = self.local_route(shortcut, shortcut)
+            self.done.record()
+        shortcut.record_stream(self.side)
+        return local
+
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
@@ -547,7 +703,17 @@ class MistralLatentMoE(nn.Module):
         down_proj_input: torch.Tensor | QuantizedActivation,
         local: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if local is not None:
+        if local is not None and self.late_overlap:
+            name = _encode_layer_name(self.name)
+            shared = self.shared_experts(ffn_input)
+            torch.ops.vllm.ml5_late_join_inplace(local, shared, name)
+            routed = local
+        elif local is not None and self.draft_overlap:
+            shared = self.shared_experts(ffn_input)
+            self.done.wait()
+            local.record_stream(torch.cuda.current_stream())
+            routed = local
+        elif local is not None:
             shared = self.shared_experts(ffn_input)
             if self.prefill_overlap:
                 shared = torch.ops.vllm.ml5_prefill_shared_reduce(
@@ -560,9 +726,13 @@ class MistralLatentMoE(nn.Module):
         else:
             routed = self.local_route(router_input, down_proj_input)
         if self.merge_reductions:
-            shared = self.shared_experts(ffn_input)
-            pair = torch.cat((routed.flatten(), shared.flatten()))
-            merged = tensor_model_parallel_all_reduce(pair)
+            if local is None:
+                shared = self.shared_experts(ffn_input)
+            if envs.VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE:
+                merged = torch.ops.vllm.ml5_reduce_pair(routed, shared)
+            else:
+                pair = torch.cat((routed.flatten(), shared.flatten()))
+                merged = tensor_model_parallel_all_reduce(pair)
             split = routed.numel()
             routed = merged[:split].view_as(routed)
             shared = merged[split:].view_as(shared)

@@ -34,6 +34,7 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa_octave import (
     write_k4v4_rows,
 )
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
+    default_num_splits,
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fwd,
 )
@@ -548,7 +549,17 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         query, output = query[:tokens], output[:tokens]
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
         token_to_req = attn_metadata.token_to_req[:tokens]
+        splits: dict[str, int] = {}
         if query.shape[0] < tokens and hasattr(layer, "mtp_prefill_rows"):
+            if rdna_decode.GFX1201 and not self.is_fp8:
+                # Keep the split count, and the rounding, of the full batch.
+                splits["num_splits"] = default_num_splits(
+                    tokens,
+                    query.shape[1],
+                    topk.shape[1],
+                    query.device.index,
+                    fp8=False,
+                )
             selected = cast(torch.Tensor, layer.mtp_prefill_rows)[: query.shape[0]]
             topk = topk.index_select(0, selected)
             token_to_req = token_to_req.index_select(0, selected)
@@ -621,6 +632,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 self.scale,
                 topk_length=counts,
                 out=output,
+                **splits,
             )
         return output
 
@@ -713,6 +725,8 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         if (
             query_rows is not None
+            # On gfx1201 a split projection is a different kernel layout.
+            and not rdna_decode.GFX1201
             and hasattr(self.qkv_proj, "weight_scale")
             and self.qkv_proj.weight_scale.dtype == torch.uint8
             and self.qkv_proj.weight.dtype == torch.float8_e4m3fn

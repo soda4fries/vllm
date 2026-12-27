@@ -95,6 +95,9 @@ class DraftLogitsCache:
     drafts invalid, so verification rejects them and samples from the target.
     """
 
+    # Optional target ID -> packed column. Negative means zero draft mass.
+    target_to_draft: torch.Tensor | None = None
+
     def __init__(
         self,
         max_num_reqs: int,

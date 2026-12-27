@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import torch
 import torch.nn as nn
 
+from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -11,6 +13,32 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
+
+    def _init_draft_logits(self, target_model: nn.Module) -> None:
+        extra = self.vllm_config.additional_config
+        backend = (
+            extra.get("gfx1201_compact_proposals") if isinstance(extra, dict) else None
+        )
+        if not backend:
+            return super()._init_draft_logits(target_model)
+
+        from .compact import CompactDraftCache
+
+        self.draft_logits = CompactDraftCache.for_mtp(self, backend)
+
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        # ML5's compact quantized draft projects in model dtype even with
+        # an FP32 target. Cache the unscaled logits in their original dtype.
+        extra = vllm_config.additional_config
+        if (
+            isinstance(extra, dict)
+            and extra.get("gfx1201_draft_vocab")
+            and getattr(vllm_config, "speculative_config", None) is not None
+            and vllm_config.speculative_config.draft_sample_method == "probabilistic"
+            and hasattr(self.model, "draft_vocab_ids")
+        ):
+            return self.model.logits_processor.head_dtype, -float("inf")
+        return super().draft_logits_spec(vllm_config)
 
     def load_draft_model(
         self,

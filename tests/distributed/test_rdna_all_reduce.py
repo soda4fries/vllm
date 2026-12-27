@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -9,6 +11,7 @@ from vllm.platforms import current_platform
 
 
 def _replay(rank: int, rendezvous: str, mode: str):
+    os.environ["VLLM_ROCM_ML5_GFX1201_PAIR_REDUCE"] = "1"
     from vllm.distributed.device_communicators.rdna_ar import RdnaAllReduce
 
     torch.accelerator.set_device_index(rank)
@@ -22,12 +25,17 @@ def _replay(rank: int, rendezvous: str, mode: str):
             sizes = (3072, 9216, 8, 49152, 153600, 262144, 3840)
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
                 results = [ar.reduce(x[:n]) for n in sizes]
+                pair = ar.reduce_pair(x[3072:3840], x[:3072])
             for step in range(32):
                 x.fill_(step + 3 * rank)
                 graph.replay()
                 for n, result in zip(sizes, results):
                     expected = torch.full_like(x[:n], 2 * step + 3)
                     torch.testing.assert_close(result, expected, atol=0, rtol=0)
+            x[:3840] = torch.arange(3840, device="cuda") % 251 + rank
+            graph.replay()
+            joined = torch.cat((results[-1][3072:], results[-1][:3072]))
+            torch.testing.assert_close(pair, joined, atol=0, rtol=0)
             dist.barrier()
         finally:
             ar.close()

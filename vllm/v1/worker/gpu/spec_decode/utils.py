@@ -100,6 +100,13 @@ class DraftTokensHandler:
         for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
             self._draft_tokens_by_req[req_id] = (row, copy)
 
+    def replace(self, req_id: str, draft_tokens: np.ndarray) -> None:
+        """Newer drafts for one request, in pinned memory that the work queued so
+        far on the current stream fills."""
+        event = torch.Event(blocking=True)
+        event.record()
+        self._draft_tokens_by_req[req_id] = (draft_tokens, _PendingCopy(event))
+
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
 

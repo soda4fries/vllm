@@ -155,6 +155,7 @@ def _compute_global_logprobs_and_logsumexp(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    target_to_draft_ptr=None,
 ):
     target_logit = tl.load(
         target_logits_ptr + logit_idx * target_logits_stride + token,
@@ -173,6 +174,10 @@ def _compute_global_logprobs_and_logsumexp(
     target_log_prob = target_logit - target_lse
     if HAS_DRAFT_LOGITS:
         # draft_logits is stored pre-temperature, so apply scale first.
+        draft_token = token
+        if target_to_draft_ptr is not None:
+            draft_token = tl.load(target_to_draft_ptr + token, mask=mask, other=-1)
+            mask = mask & (draft_token >= 0)
         draft_logit = (
             tl.load(
                 draft_logits_ptr
@@ -181,8 +186,8 @@ def _compute_global_logprobs_and_logsumexp(
                 )
                 * draft_logits_stride_0
                 + draft_step * draft_logits_stride_1
-                + token,
-                mask=mask & (token < draft_vocab_size),
+                + draft_token,
+                mask=mask & (draft_token < draft_vocab_size),
                 other=float("-inf"),
             ).to(tl.float32)
             / draft_temp
@@ -593,6 +598,7 @@ def _rejection_kernel(
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
     draft_temp_ptr,
+    target_to_draft_ptr=None,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -719,6 +725,7 @@ def _rejection_kernel(
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
+                        target_to_draft_ptr,
                     )
                 )
                 if FLY_WINDOW_SIZE == 0 or pending_rejection < 0:
@@ -895,6 +902,7 @@ def _resample_kernel(
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     SKIP_MASKED_BLOCKS: tl.constexpr,
     draft_temp_ptr,
+    target_to_draft_ptr=None,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -969,6 +977,12 @@ def _resample_kernel(
         residual_logits = target_logits
     elif HAS_DRAFT_LOGITS:
         # draft_logits is stored pre-temperature, so apply scale first.
+        draft_block = block
+        if target_to_draft_ptr is not None:
+            # Look up q only on the support of p. Off-map q is zero.
+            live = target_mask & (target_logits > float("-inf"))
+            draft_block = tl.load(target_to_draft_ptr + block, mask=live, other=-1)
+            draft_mask = draft_block >= 0
         draft_logits = (
             tl.load(
                 draft_logits_ptr
@@ -977,7 +991,7 @@ def _resample_kernel(
                 )
                 * draft_logits_stride_0
                 + resample_idx * draft_logits_stride_1
-                + block,
+                + draft_block,
                 mask=draft_mask,
                 other=float("-inf"),
             ).to(tl.float32)
@@ -1187,7 +1201,13 @@ def rejection_sample(
     assert draft_temperature.shape == temperature.shape
     draft_logits = None
     draft_logits_row_mapping = None
+    target_to_draft = None
     if draft_logits_cache is not None:
+        target_to_draft = draft_logits_cache.target_to_draft
+        if target_to_draft is not None:
+            if use_block_verification or contexts is not None or fly_window_size:
+                raise ValueError("Compact proposals require standard verification")
+            assert target_to_draft.numel() == target_logits.shape[-1]
         draft_logits = draft_logits_cache.values
         draft_logits_row_mapping = draft_logits_cache.row_mapping
     assert draft_logits is None or (
@@ -1427,6 +1447,7 @@ def rejection_sample(
         USE_BLOCK_VERIFICATION=use_block_verification,
         FLY_WINDOW_SIZE=fly_window_size,
         num_warps=1,
+        target_to_draft_ptr=target_to_draft,
         draft_temp_ptr=draft_temperature,
     )
 
@@ -1479,6 +1500,7 @@ def rejection_sample(
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
         SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,
+        target_to_draft_ptr=target_to_draft,
         draft_temp_ptr=draft_temperature,
     )
 

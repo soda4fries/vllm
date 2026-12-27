@@ -851,7 +851,10 @@ class VllmConfig:
             or not speculative_config.uses_dynamic_speculative_decoding()
             or num_new_sampled_tokens <= 0
         ):
-            return {decode_query_len: max_num_seqs}
+            shorter = range(2, decode_query_len)
+            if not envs.VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS:
+                shorter = range(0)
+            return {**dict.fromkeys(shorter, 1), decode_query_len: max_num_seqs}
         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
         dense_schedule = build_dynamic_sd_schedule_lookup(

@@ -661,11 +661,13 @@ class MistralLarge5Indexer(nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.wq_b",
         )
+        online = getattr(vllm_config.quant_config, "online_quantization_config", None)
+        probe = f"{prefix}.wk_weights_proj" in getattr(online, "expected", {})
         self.wk_weights_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [self.head_dim, self.n_heads],
             bias=False,
-            quant_config=None,
+            quant_config=online if probe else None,
             disable_tp=True,
             prefix=f"{prefix}.wk_weights_proj",
         )

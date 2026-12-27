@@ -1829,6 +1829,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
+        if envs.VLLM_ROCM_ML5_GFX1201_GREEDY_VERIFY and self.batch_sharder is None:
+            from vllm.models.mistral.mistral_large5.amd import gfx1201_greedy_gather
+
+            verified = gfx1201_greedy_gather.verify(
+                self, input_batch, grammar_output, hidden_states
+            )
+            if verified is not None:
+                return verified, verified.num_sampled, verified.num_rejected
         if self.batch_sharder is not None:
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
@@ -1850,7 +1858,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if envs.VLLM_ROCM_ML5_GFX1201_GREEDY_GATHER:
+                from vllm.models.mistral.mistral_large5.amd import (
+                    gfx1201_greedy_gather,
+                )
+
+                logits = gfx1201_greedy_gather.sample_logits(
+                    self, input_batch, grammar_output, sample_hidden_states
+                )
+            elif envs.VLLM_ROCM_GFX1201_CERTIFIED_HEAD != "off":
+                from vllm.models.mistral.mistral_large5.amd.gfx1201_certified import (
+                    sample_logits,
+                )
+
+                logits = sample_logits(
+                    self, input_batch, grammar_output, sample_hidden_states
+                )
+            else:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -2299,7 +2324,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            if envs.VLLM_ROCM_ML5_GFX1201_ADAPT_ROWS:
+                from vllm.models.mistral.mistral_large5.amd import gfx1201_adapt_rows
+
+                model_output = gfx1201_adapt_rows.run_window(
+                    self, input_batch, batch_desc
+                )
+            else:
+                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(

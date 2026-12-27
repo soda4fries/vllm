@@ -1,0 +1,54 @@
+# DRAFT v1, unqualified. Source adjacent profile.env first.
+served-model-name: nemochonk
+host: 127.0.0.1
+port: 28000
+tokenizer-mode: mistral
+config-format: mistral
+load-format: mistral
+reasoning-parser: mistral
+tool-call-parser: mistral
+enable-auto-tool-choice: true
+tensor-parallel-size: 2
+limit-mm-per-prompt:
+  image: 0
+max-model-len: 10240
+max-num-batched-tokens: 4096
+max-num-seqs: 4
+kv-cache-memory-bytes: 922746880
+gpu-memory-utilization: 0.95
+enable-prefix-caching: false
+max-logprobs: 0
+api-server-count: 1
+middleware: c1_admission.SingleRequest
+additional-config:
+  gfx1201_draft_vocab: profiles/vocab65536.json
+  ml5_dense:
+    tier: dense_mxfp4_mixed
+    gpu: gfx1201
+speculative-config:
+  method: mtp
+  num_speculative_tokens: 3
+  draft_lm_head_quantization: int4_per_group_32_asym
+compilation-config:
+  mode: 3
+  cudagraph_mode: FULL_DECODE_ONLY
+  inductor_compile_config:
+    deterministic: true
+  decode_cudagraph_capture_request_sizes:
+  - 1
+  - 2
+  - 3
+  - 4
+revision: 734979ee6f2e51b194a223139ce58b00f7a6dde2
+kv-cache-dtype: fp8_ds_mla
+quantization-config:
+  targets:
+    language_model.model.layers.*.self_attn.wqkv_gate:
+      weight: mxfp4
+      activation: null
+    language_model.lm_head:
+      weight: mxfp8
+      activation: null
+    language_model.model.layers.*.mlp.w[12]:
+      weight: mxfp4
+      activation: null

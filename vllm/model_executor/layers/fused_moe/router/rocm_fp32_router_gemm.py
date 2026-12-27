@@ -11,6 +11,7 @@ import functools
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_gfx1201, on_rdna4
 from vllm.triton_utils import tl, triton
@@ -223,7 +224,10 @@ def rocm_fp32_router_gemm(
         # Reuse each router row across the batch. Preserve the RDNA4 K reduction.
         block_m = triton.next_power_of_2(num_tokens)
     elif is_gfx1201_nano_router(router_weight, num_tokens):
-        if num_tokens >= 32 and hidden_states.dtype == torch.bfloat16:
+        # Same FP32 reduction at every row count, so decode widths can use it too.
+        if (
+            num_tokens >= 32 or envs.VLLM_ROCM_ML5_GFX1201_ROUTER_DECODE
+        ) and hidden_states.dtype == torch.bfloat16:
             kernel = _flydsl_router()
             if kernel is not None:
                 kernel(hidden_states, router_weight, output)

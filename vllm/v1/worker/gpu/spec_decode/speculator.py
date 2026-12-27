@@ -640,6 +640,19 @@ class DraftModelSpeculator(BaseSpeculator):
             # Compact proposal head: skip the full-vocabulary scatter.
             return self.model.compute_greedy_draft_ids(hidden_states)
 
+        if draft_logits is not None and draft_logits.target_to_draft is not None:
+            from vllm.v1.worker.gpu.spec_decode.mtp.compact import CompactDraftCache
+
+            assert isinstance(draft_logits, CompactDraftCache)
+            return draft_logits.sample(
+                self.model.logits_processor(self.model.lm_head, hidden_states),
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_src_positions,
+                draft_step,
+            )
+
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(

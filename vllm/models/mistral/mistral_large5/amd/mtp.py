@@ -37,7 +37,11 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral_large5.amd import is_rdna
+from vllm.models.mistral.mistral_large5.amd import (
+    is_rdna,
+    rdna_decode,
+    rdna_draft_exact,
+)
 from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
     exclude_ml5_draft_latent_projections_without_fp8_scales,
 )
@@ -200,13 +204,22 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
+        routed_in = local = None
+        if getattr(self.mlp, "draft_overlap", False):
+            # Same shortcut and norm as below, ahead of the attention.
+            assert self.has_shortcut and self.mlp.shortcut_norm is not None
+            assert residual is not None
+            if rows is not None:
+                residual = residual.index_select(0, rows)
+            routed_in = self.mlp.shortcut_norm(residual)
+            local = self.mlp.draft_fork(routed_in)
         if normed_bf16 is None:
             attn_out = self.self_attn(normed_attn, query_rows=rows)
         else:
             attn_out = self.self_attn(
                 normed_attn, normed_hidden_states=normed_bf16, query_rows=rows
             )
-        if rows is not None:
+        if rows is not None and routed_in is None:
             residual = residual.index_select(0, rows)
         shortcut_in = residual if self.has_shortcut else None
         if shortcut_in is None:
@@ -215,17 +228,18 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             # The latent shortcut consumes the pre-attention residual. The
             # normal RMSNorm call donates its residual to the fused add op.
             norm = self.post_attention_layernorm
-            normed_ffn, residual = ir.ops.fused_add_rms_norm(
+            add_norm = getattr(norm, "exact_add", ir.ops.fused_add_rms_norm)
+            normed_ffn, residual = add_norm(
                 attn_out, residual, norm.weight.data, norm.variance_epsilon
             )
 
         if isinstance(self.mlp, MistralLatentMoE):
-            if self.has_shortcut:
+            if routed_in is None and self.has_shortcut:
                 assert shortcut_in is not None and self.mlp.shortcut_norm is not None
                 routed_in = self.mlp.shortcut_norm(shortcut_in)
-            else:
+            elif routed_in is None:
                 routed_in = normed_ffn
-            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in, local)
             if final_norm is not None:
                 return torch.ops.vllm.ml5_draft_add_norm(
                     routed_out,
@@ -317,10 +331,21 @@ class MistralLarge5MTPModel(nn.Module):
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
         self.prefill_rows: torch.Tensor | None = None
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        # On gfx1201 the exact norms reproduce the full batch's reduction order,
+        # and the other kernels round a row the same way at any row count.
         self.select_rows = (
-            GFX1151
+            (
+                (GFX1151 and tp == 1)
+                or (
+                    GFX1201
+                    and tp == 2
+                    and envs.VLLM_ROCM_ML5_GFX1201_DRAFT_ROWS
+                    and envs.VLLM_ROCM_ML5_RDNA_DRAFT_EXACT
+                    and rdna_decode.INVARIANT
+                )
+            )
             and config.num_hidden_layers == 1
-            and vllm_config.parallel_config.tensor_parallel_size == 1
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
             and not vllm_config.lora_config
         )
@@ -341,7 +366,10 @@ class MistralLarge5MTPModel(nn.Module):
             topk[: rows.numel()].copy_(topk.index_select(0, rows))
 
     def _query_rows(self, tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if self.prefill_rows is not None:
+        # Wider gfx1201 batches would compare the prefill and decode kernels.
+        if self.prefill_rows is not None and not (
+            GFX1201 and tokens > rdna_decode.MAX_DECODE_TOKENS
+        ):
             metadata = get_forward_context().attn_metadata
             attn = self.layers[str(self.layer_offset)].self_attn.attn
             if isinstance(metadata, dict) and attn.layer_name in metadata:
@@ -387,13 +415,14 @@ class MistralLarge5MTPModel(nn.Module):
             if isinstance(layer.mlp, MistralLatentMoE):
                 return layer(x, None, final_norm=self.norm)[0]
         residual: torch.Tensor | None = None
-        for i in range(self.config.num_hidden_layers):
-            layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual, rows)
-        if residual is not None:
-            x, _ = self.norm(x, residual)
-        else:
-            x = self.norm(x)
+        with rdna_draft_exact.batch_rows(x.shape[0] if rows is not None else None):
+            for i in range(self.config.num_hidden_layers):
+                layer = self.layers[str(self.layer_offset + i)]
+                x, residual = layer(x, residual, rows)
+            if residual is not None:
+                x, _ = self.norm(x, residual)
+            else:
+                x = self.norm(x)
         if selection is not None:
             # Only the last row is sampled. Padding can duplicate row zero.
             return x.index_select(0, selection[1].clamp(0, x.shape[0] - 1))
@@ -433,6 +462,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         draft_quant_config = get_draft_quant_config(vllm_config)
         if draft_quant_config is not None:
+            extra = vllm_config.additional_config
+            if isinstance(extra, dict) and "ml5_dense" in extra:
+                # MTP inherits a copy of target overrides. Keep its native body.
+                draft_quant_config.online_quantization_config = None
             configure_quant_config(draft_quant_config, type(self))
             draft_load_config = (
                 speculative_config.draft_load_config or vllm_config.load_config
@@ -459,6 +492,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         finally:
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
+        # Only the eager draft: Inductor would trace these launches.
+        eager = getattr(self.model, "do_not_compile", False)
+        if envs.VLLM_ROCM_ML5_RDNA_DRAFT_EXACT and is_rdna() and eager:
+            rdna_draft_exact.install(self.model)
 
         # load_eagle_model installs the shared head or its quantized copy.
         if not GFX1201:
@@ -520,6 +557,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 persistent=False,
             )
             self.draft_head_local_rows = ids if tp == 1 else rows
+            self.draft_vocab_greedy_remap = (
+                tp == 2 and envs.VLLM_ROCM_ML5_GFX1201_DRAFT_WINNER
+            )
             if tp == 1:
                 self.draft_vocab_greedy_remap = True
                 init_logger(__name__).info(
@@ -579,6 +619,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
     def compute_greedy_draft_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Sorted IDs preserve first-index tie breaking without a full scatter.
+        if GFX1201:
+            from vllm.models.mistral.mistral_large5.amd.gfx1201_draft import (
+                greedy_draft_ids,
+            )
+
+            local = self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+            return greedy_draft_ids(local, self.draft_vocab_ids)
         from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
         logits = self.logits_processor(self.lm_head, hidden_states)

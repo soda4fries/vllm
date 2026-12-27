@@ -257,6 +257,20 @@ def _merge_splits(
     tl.store(lse_out + row, tl.where(valid, max_lse + tl.log(total), float("inf")))
 
 
+def default_num_splits(
+    tokens: int, heads: int, topk: int, device_index: int, *, fp8: bool
+) -> int:
+    """Key ranges per query. The merge order, and so the rounding, follows it."""
+    groups = triton.cdiv(heads, _BLOCK_H)
+    # Small wave32 workgroups need multiple resident splits per CU.
+    units = num_compute_units(device_index)
+    if GFX1201 and fp8:
+        units *= 16
+    target = units * (4 if GFX1151 and fp8 else 1) // (tokens * groups)
+    target = min(target, topk // 128)
+    return max(s for s in (1, 2, 4, 8, 16) if s <= max(target, 1))
+
+
 def _run_sparse_mqa(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -298,13 +312,7 @@ def _run_sparse_mqa(
     groups = triton.cdiv(heads, _BLOCK_H)
     fast_fp8 = GFX1151 and fp8
     if num_splits is None:
-        # Small wave32 workgroups need multiple resident splits per CU.
-        units = num_compute_units(q.device.index)
-        if GFX1201 and fp8:
-            units *= 16
-        target = units * (4 if fast_fp8 else 1) // (tokens * groups)
-        target = min(target, topk // 128)
-        num_splits = max(s for s in (1, 2, 4, 8, 16) if s <= max(target, 1))
+        num_splits = default_num_splits(tokens, heads, topk, q.device.index, fp8=fp8)
     assert num_splits in (1, 2, 4, 8, 16)
     dst, dst_max, dst_lse = out, max_logits, lse
     if num_splits > 1:
