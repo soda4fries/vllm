@@ -24,11 +24,19 @@ from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualConnectio
 from vllm.platforms import current_platform
 
 
-@pytest.fixture
-def rocm_mistral5_config(monkeypatch):
+def _mock_rocm_arch(monkeypatch, arch: str) -> None:
     monkeypatch.setitem(
-        sys.modules, "vllm.platforms.rocm", SimpleNamespace(on_gfx950=lambda: True)
+        sys.modules,
+        "vllm.platforms.rocm",
+        SimpleNamespace(
+            on_gfx950=lambda: arch == "gfx950", on_gfx1151=lambda: arch == "gfx1151"
+        ),
     )
+
+
+@pytest.fixture(params=["gfx950", "gfx1151"])
+def rocm_mistral5_config(monkeypatch, request):
+    _mock_rocm_arch(monkeypatch, request.param)
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, decode_context_parallel_size=1
@@ -49,6 +57,12 @@ def rocm_mistral5_config(monkeypatch):
 
 def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_mistral5_config):
     verify_device(rocm_mistral5_config)
+
+
+def test_amd_config_rejects_other_archs(rocm_mistral5_config, monkeypatch):
+    _mock_rocm_arch(monkeypatch, "gfx942")
+    with pytest.raises(NotImplementedError, match="gfx950 or gfx1151"):
+        verify_device(rocm_mistral5_config)
 
 
 @pytest.mark.parametrize(

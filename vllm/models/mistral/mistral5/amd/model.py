@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral 5 decoder and Pixtral wrapper for AMD gfx950."""
+"""Mistral 5 decoder and Pixtral wrapper for AMD gfx950 and gfx1151."""
 
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast

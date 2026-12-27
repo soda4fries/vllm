@@ -39,6 +39,7 @@ if current_platform.is_rocm():
     from vllm.platforms.rocm import (
         _ON_GFX942,
         _ON_GFX950,
+        _ON_GFX1151,
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
@@ -46,6 +47,7 @@ if current_platform.is_rocm():
 else:
     _ON_GFX942 = False
     _ON_GFX950 = False
+    _ON_GFX1151 = False
     _ON_GFX1250 = False
     _ON_RDNA = False
 
@@ -884,7 +886,7 @@ def rocm_fp8_paged_mqa_logits(
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
     if (
-        (_ON_GFX950 or _ON_GFX942)
+        (_ON_GFX950 or _ON_GFX942 or (_ON_GFX1151 and cache_layout == "NORMAL"))
         and block_size > 1
         and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
     ):

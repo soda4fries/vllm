@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sparse MQA cache writes on gfx950: BF16 or OCP E4M3 with FP32 scales."""
+"""Sparse MQA cache writes on ROCm: BF16 or OCP E4M3 with FP32 scales."""
 
 import math
 

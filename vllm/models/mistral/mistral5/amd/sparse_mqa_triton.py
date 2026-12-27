@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx950 sparse attention over selected BF16 or E4M3 [K | V] rows."""
+"""ROCm sparse attention over selected BF16 or E4M3 [K | V] rows."""
 
 import torch
 
@@ -166,7 +166,7 @@ def _run_sparse_mqa(
     fp8: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if attn_sink is not None:
-        raise NotImplementedError("gfx950 sparse MQA does not support attention sinks")
+        raise NotImplementedError("AMD sparse MQA does not support attention sinks")
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == HEAD_SIZE
     assert q.stride(-1) == 1
     tokens, heads, _ = q.shape

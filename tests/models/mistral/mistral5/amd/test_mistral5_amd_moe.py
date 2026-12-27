@@ -278,7 +278,7 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     workspace_init, monkeypatch, tp, topk, tokens, invariant
 ):
     if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
-        pytest.skip("native MXFP4 experts require ROCm gfx950")
+        pytest.skip("MXFP4 experts require ROCm gfx950 or gfx1151")
 
     import vllm.envs as envs
     from tests.kernels.moe.modular_kernel_tools.common import (

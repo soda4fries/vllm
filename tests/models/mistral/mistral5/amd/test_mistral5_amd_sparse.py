@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Numerics and HIP graph coverage for the NemoChonk gfx950 sparse path."""
+"""Numerics and HIP graph coverage for the NemoChonk gfx950/gfx1151 sparse path."""
 
 import pytest
 import torch
@@ -27,13 +27,13 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 
 
 @pytest.fixture(autouse=True)
-def require_gfx950():
+def require_supported_arch():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151
 
-    if not on_gfx950():
-        pytest.skip("requires gfx950")
+    if not (on_gfx950() or on_gfx1151()):
+        pytest.skip("requires gfx950 or gfx1151")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -190,8 +190,10 @@ def test_bf16_indexer_per_query_causal_lengths():
         assert torch.isneginf(logits[i, length:]).all()
 
 
-def test_fp8_indexer_paged_logits_consume_packed_cache():
+@pytest.mark.parametrize("dispatch", [False, True])
+def test_fp8_indexer_paged_logits_consume_packed_cache(dispatch: bool):
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_fp8_paged_mqa_logits,
         rocm_fp8_paged_mqa_logits_triton,
     )
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
@@ -207,14 +209,12 @@ def test_fp8_indexer_paged_logits_consume_packed_cache():
     seq_len = torch.tensor([[66, 67]], device="cuda", dtype=torch.int32)
     init_workspace_manager(torch.device("cuda"))
     try:
-        logits = rocm_fp8_paged_mqa_logits_triton(
-            q_fp8.unsqueeze(0),
-            cache.unsqueeze(2),
-            w,
-            seq_len,
-            table,
-            128,
-        )
+        args = (q_fp8.unsqueeze(0), cache.unsqueeze(2), w, seq_len, table)
+        if dispatch:
+            # The model's block-flat cache must reach the block-flat reader.
+            logits = rocm_fp8_paged_mqa_logits(*args, None, 128, cache_layout="NORMAL")
+        else:
+            logits = rocm_fp8_paged_mqa_logits_triton(*args, 128)
         k_fp8, k_scale = _fp8_reference(k, 0.0)
         order = torch.roll(torch.arange(128, device="cuda"), 64)
         for i, length in enumerate((66, 67)):

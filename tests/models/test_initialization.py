@@ -212,10 +212,10 @@ def can_initialize(
         from vllm.platforms import current_platform
 
         if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx950
+            from vllm.platforms.rocm import on_gfx950, on_gfx1151
 
-            if not on_gfx950():
-                pytest.skip("Mistral 5 on ROCm requires gfx950")
+            if not (on_gfx950() or on_gfx1151()):
+                pytest.skip("Mistral 5 on ROCm requires gfx950 or gfx1151")
         elif not (
             current_platform.is_cuda()
             and (
