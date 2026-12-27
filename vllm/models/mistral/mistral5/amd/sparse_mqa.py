@@ -223,7 +223,18 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
         if self.is_fp8:
-            config = get_current_vllm_config().model_config.hf_text_config
+            vllm_config = get_current_vllm_config()
+            if (
+                on_gfx1151()
+                and num_heads == 16
+                and vllm_config.parallel_config.tensor_parallel_size == 1
+            ):
+                from vllm.models.mistral.mistral5.amd import (
+                    sparse_mqa_fp8_prefill_gfx1151 as fp8_prefill,
+                )
+
+                self.kernel = fp8_prefill.sparse_mqa_fp8_fwd
+            config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0)
             )
