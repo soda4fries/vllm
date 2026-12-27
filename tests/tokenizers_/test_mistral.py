@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import os
+import random
+from pathlib import Path
 from typing import Any
 
 import llguidance
@@ -9,10 +12,12 @@ import pytest
 from mistral_common.exceptions import InvalidMessageStructureException
 from mistral_common.guidance.grammar_factory import GrammarFactory
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, SpecialTokens
+from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
+from vllm.tokenizers import tekken_split
 from vllm.tokenizers.mistral import (
     MistralTokenizer,
     _validate_apply_chat_template_args,
@@ -2280,6 +2285,40 @@ def test_convert_ids_to_tokens_pre_args_tekken():
     ids = tokenizer.encode("Hello world !", add_special_tokens=False)
     tokens = tokenizer.convert_ids_to_tokens(ids, skip_special_tokens=True)
     assert len(tokens) > 0
+
+
+def _long_texts() -> list[str]:
+    rng = random.Random(0)
+    pieces = [
+        *("word ", "Word", " the", "a", " ", "  ", "\n", " \n", "\r\n", "\t", "'s"),
+        *("/", "1234567", "12", ".", "...\n//", "\u0301", " \u0301", "\u3000"),
+        *("\u00a0", "你好", "ſ", "ǅ", "١٢", "\U0001f469\u200d\U0001f4bb", "x 999 "),
+    ]
+    return [
+        "The quick brown fox jumps over the lazy dog. " * 400,
+        Path(tekken_split.__file__).read_text() * 4,
+        ("alpha" + " " * 300 + "beta\n\n\t  \n") * 100,
+        *("".join(rng.choices(pieces, k=4000)) for _ in range(20)),
+    ]
+
+
+def test_tekken_encodes_long_texts_on_several_threads():
+    """Encoding the parts of a long text must give the ids of the whole text."""
+    tokenizer = MistralTokenizer.from_pretrained("mistralai/Magistral-Small-2509")
+    tekken = tokenizer.tokenizer
+    assert isinstance(tekken, Tekkenizer)
+    for text in [*_long_texts(), "你好世界" * 5000]:
+        for bos in (True, False):
+            expected = Tekkenizer.encode(tekken, text, bos=bos, eos=False)
+            assert tokenizer.encode(text, add_special_tokens=bos) == expected
+
+    # A forked child must not wait for helper threads that only the parent has.
+    text = _long_texts()[0]
+    assert len(tekken_split._split(text)) > 1
+    expected = tokenizer.encode(text)
+    if (pid := os.fork()) == 0:
+        os._exit(0 if tokenizer.encode(text) == expected else 1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
 
 
 # ---------------------------------------------------------------------------
