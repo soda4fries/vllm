@@ -428,7 +428,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"
       "csrc/rocm/quickreduce/torch_bindings.cpp"
-      "csrc/rocm/quickreduce/custom_quickreduce.cu")
+      "csrc/rocm/quickreduce/custom_quickreduce.cu"
+      "csrc/rocm/tp2_allreduce/torch_bindings.cpp"
+      "csrc/rocm/tp2_allreduce/tp2_allreduce.cu")
   endif()
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1011,6 +1013,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
     USE_SABI 3
     WITH_SOABI)
+  if(VLLM_GPU_LANG STREQUAL "HIP")
+    # Flush denormals in the BF16 sums like AITER's custom all-reduce.
+    set_source_files_properties(
+      "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/tp2_allreduce/tp2_allreduce.hip"
+      PROPERTIES COMPILE_OPTIONS "-fgpu-flush-denormals-to-zero")
+  endif()
   if(VLLM_OCTAVE_KV)
     # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of the
     # output copies it through 64 extra VGPRs and halves the occupancy.

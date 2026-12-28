@@ -1481,6 +1481,22 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
     ca = aiter_ar.aiter_ca
     use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
 
+    if (
+        not use_1stage
+        and not gemma_norm
+        and aiter_ar.use_tp2_large(input_)
+        and input_.shape == residual.shape
+        and residual.dtype == weight.dtype == torch.bfloat16
+        and input_.shape[-1] % 8 == 0
+        and input_.shape[-1] <= 4096
+        and weight.shape == (input_.shape[-1],)
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and residual.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+    ):
+        assert aiter_ar.tp2_large is not None
+        return aiter_ar.tp2_large.fused_add_rms_norm(input_, residual, weight, epsilon)
+
     if not use_1stage:
         from vllm.distributed import get_tp_group
 

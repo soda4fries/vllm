@@ -3626,6 +3626,42 @@ def qr_max_size() -> int:
     return torch.ops._C_custom_ar.qr_max_size()
 
 
+# large-message TP2 all-reduce (gfx950)
+def tp2_ar_init(rank: int) -> int:
+    return torch.ops._C_custom_ar.tp2_ar_init(rank)
+
+
+def tp2_ar_destroy(fa: int) -> None:
+    torch.ops._C_custom_ar.tp2_ar_destroy(fa)
+
+
+def tp2_ar_get_handle(fa: int) -> torch.Tensor:
+    return torch.ops._C_custom_ar.tp2_ar_get_handle(fa)
+
+
+def tp2_ar_open_handle(fa: int, handle: torch.Tensor) -> None:
+    torch.ops._C_custom_ar.tp2_ar_open_handle(fa, handle)
+
+
+def tp2_ar_all_reduce(
+    fa: int, inp: torch.Tensor, out: torch.Tensor, blocks: int, threads: int
+) -> None:
+    torch.ops._C_custom_ar.tp2_ar_all_reduce(fa, inp, out, blocks, threads)
+
+
+def tp2_ar_add_rms_norm(
+    norm_out: torch.Tensor,
+    residual_out: torch.Tensor,
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> None:
+    torch.ops._C_custom_ar.tp2_ar_add_rms_norm(
+        norm_out, residual_out, input, residual, weight, eps
+    )
+
+
 def sm100_cutlass_mla_decode(
     out: torch.Tensor,
     lse: torch.Tensor,

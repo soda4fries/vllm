@@ -152,6 +152,86 @@ def test_rocm_aiter_custom_allreduce(
     multi_process_parallel(monkeypatch, tp_size, pipeline_parallel_size, test_target)
 
 
+def _on_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import get_cdna_version
+
+    return get_cdna_version() == 4
+
+
+def _bf16_with_special_values(shape: tuple[int, int], seed: int) -> torch.Tensor:
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(shape, generator=gen, device="cuda", dtype=torch.float32)
+    x = (x * torch.exp2(torch.randint(-20, 20, shape, device="cuda"))).bfloat16()
+    bits = x.view(torch.int16).flatten()
+    # Subnormals, -0, Inf and NaN take the uncoded path of the TP2 kernel.
+    bits[::4099] = 0x0001
+    bits[1::8191] = -0x8000
+    bits[2::65537] = 0x7F80
+    bits[3::131071] = 0x7FC0
+    return x
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def tp2_large_allreduce(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+) -> None:
+    with monkeypatch.context() as m:
+        _configure_aiter_custom_ar_env(m)
+
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        aiter_ar = cuda_communicator(get_tp_group()).aiter_ar_comm
+        assert aiter_ar is not None and aiter_ar.tp2_large is not None
+        ca = aiter_ar.aiter_ca
+
+        # Row counts that leave partial tiles and partial code groups.
+        for rows, hidden in ((683, 3072), (4100, 3072), (8192, 768)):
+            inp = _bf16_with_special_values((rows, hidden), seed=rank)
+            assert aiter_ar.use_tp2_large(inp)
+            expected = ca.custom_all_reduce(inp)
+            out = tensor_model_parallel_all_reduce(inp)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+            with graph_capture(device=device) as ctx:
+                torch.accelerator.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=ctx.stream):
+                    graph_out = tensor_model_parallel_all_reduce(inp)
+            for _ in range(3):
+                graph.replay()
+            assert torch.equal(graph_out.view(torch.int16), expected.view(torch.int16))
+
+            residual = _bf16_with_special_values((rows, hidden), seed=7)
+            residual = residual.nan_to_num(0.0, 0.0, 0.0)
+            inp = inp.nan_to_num(0.0, 0.0, 0.0)
+            weight = torch.randn(hidden, device=device).bfloat16()
+            expected = ca.custom_fused_ar_rms(
+                inp, residual, weight, 1e-5, use_1stage=False, gemma_norm=False
+            )
+            assert expected is not None
+            out, res = torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm(
+                inp, residual, weight, 1e-5
+            )
+            assert torch.equal(out.view(torch.int16), expected[0].view(torch.int16))
+            assert torch.equal(res.view(torch.int16), expected[1].view(torch.int16))
+
+
+@pytest.mark.skipif(not is_aiter_found(), reason="AITER is not installed")
+@pytest.mark.skipif(not _on_gfx950(), reason="gfx950 only")
+@multi_gpu_test(num_gpus=2)
+def test_rocm_tp2_large_allreduce_matches_aiter(monkeypatch: pytest.MonkeyPatch):
+    """The gfx950 TP2 kernel is bit-identical to AITER's two-stage reduce."""
+    multi_process_parallel(monkeypatch, 2, 1, tp2_large_allreduce)
+
+
 def _num_memcpy_nodes(graph: torch.cuda.CUDAGraph) -> int:
     hip = ctypes.CDLL(find_loaded_library("libamdhip64"))
     handle = ctypes.c_void_p(graph.raw_cuda_graph())
@@ -193,7 +273,7 @@ def graph_allreduce_expandable_segments(
         assert aiter_ar_comm.registers_graph_buffers
 
         def capture_allreduce(capture_ctx) -> int:
-            shape, dtype = (256, 8192), torch.bfloat16
+            shape, dtype = (128, 8192), torch.bfloat16
             with capture_ctx as graph_capture_context:
                 inp = torch.ones(shape, dtype=dtype, device=device)
                 torch.accelerator.synchronize()

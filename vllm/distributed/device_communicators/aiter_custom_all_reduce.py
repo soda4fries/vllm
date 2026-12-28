@@ -11,6 +11,10 @@ the fused allreduce+RMSNorm path share a single AITER instance with its IPC buff
 import torch
 from torch.distributed import ProcessGroup
 
+from vllm.distributed.device_communicators.rocm_tp2_all_reduce import (
+    TP2LargeAllReduce,
+)
+
 
 class AiterCustomAllreduce:
     # Default IPC buffer size for AITER's CustomAllreduce.
@@ -42,6 +46,18 @@ class AiterCustomAllreduce:
         self._impl = _AiterCustomAllreduce(group, device, max_size=max_size, **kwargs)
         self._register_graph_buffers = register_graph_buffers
 
+        from vllm.platforms.rocm import get_cdna_version
+
+        # Large BF16 messages between two XGMI-connected gfx950 GPUs.
+        self.tp2_large: TP2LargeAllReduce | None = None
+        if (
+            get_cdna_version() == 4
+            and not self._impl.disabled
+            and self._impl.world_size == 2
+            and self._impl.fully_connected
+        ):
+            self.tp2_large = TP2LargeAllReduce(group, torch.device(device))
+
     @property
     def aiter_ca(self):
         return self._impl
@@ -63,13 +79,21 @@ class AiterCustomAllreduce:
             and getattr(type(self._impl), "defers_capture_registration", False)
         )
 
+    def use_tp2_large(self, inp: torch.Tensor) -> bool:
+        return self.tp2_large is not None and self.tp2_large.should_use(inp)
+
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
+        if self.use_tp2_large(inp):
+            return True
         # AITER's own check accepts any dtype, but its kernel then raises.
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
         return self._impl.should_custom_ar(inp)
 
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
+        if self.use_tp2_large(inp):
+            assert self.tp2_large is not None
+            return self.tp2_large.all_reduce(inp)
         return self._impl.custom_all_reduce(inp)
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:
@@ -127,6 +151,9 @@ class AiterCustomAllreduce:
         return self._impl.capture()
 
     def close(self) -> None:
+        if self.tp2_large is not None:
+            self.tp2_large.close()
+            self.tp2_large = None
         self._impl.close()
 
     @property
