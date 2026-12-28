@@ -13,6 +13,7 @@ weights to BF16 once per call and run a dense BF16 GEMM. Layers with at least
 On gfx1201 every column of a projection sums K in one fixed order, whatever
 the number of rows: graph-captured decode runs the FlyDSL WMMA kernel and
 other inputs a Triton kernel with the same K partitions and reduction.
+`rdna_bf16_wmma` runs unquantized BF16 projections in the same order.
 """
 
 import importlib.util

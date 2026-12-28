@@ -208,3 +208,43 @@ def test_rdna_mxfp8_gfx1201_rows_are_batch_invariant(n, k, bias):
     _assert_close_to_fp32(full, x, layer)
     for m in [*range(1, 50), 64]:
         assert torch.equal(_run(RdnaMxfp8LinearKernel, layer, x[:m]), full[:m])
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="gfx1201 fixed K order")
+@pytest.mark.parametrize(
+    "n,k,head",
+    [
+        (131072, 3072, True),
+        (9216, 3072, False),
+        (3072, 768, False),
+        (768, 3072, False),
+        (48, 3072, False),
+        (132, 3072, False),
+    ],
+)
+@pytest.mark.parametrize("bias", [False, True])
+@torch.inference_mode()
+def test_rdna_bf16_gfx1201_rows_are_batch_invariant(n, k, head, bias):
+    """BF16 projections: FlyDSL WMMA through 48 rows, Triton beyond, one K
+    order. The output head returns FP32."""
+    if head and bias:
+        pytest.skip("the output head has no bias")
+    from vllm.model_executor.kernels.linear.mxfp8.rdna_bf16_wmma import bf16_linear
+
+    torch.manual_seed(0)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.05
+    b = torch.randn(n, device="cuda", dtype=torch.bfloat16) if bias else None
+    x = torch.randn(300, k, device="cuda", dtype=torch.bfloat16)
+    full = bf16_linear(x, weight, b, head=head)
+    assert full.dtype == (torch.float32 if head else torch.bfloat16)
+    ref = x.float() @ weight.float().T
+    if bias:
+        ref += b.float()
+    rounding = 0 if head else 2**-8
+    bound = ref.abs() * rounding + (x.float().abs() @ weight.float().abs().T) * (
+        k * 2**-24
+    )
+    assert ((full.float() - ref).abs() <= bound).all()
+    for m in [*range(1, 50), 64]:
+        out = bf16_linear(x[:m], weight, b, head=head)
+        assert torch.equal(out, full[:m])
