@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     mxfp8_e4m3_quantize,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.models.mistral.mistral5.amd.dense_prefetch_gfx950 import try_mxfp8_relu2
 from vllm.models.mistral.mistral5.amd.mxfp8_relu2_bmm_gfx950 import (
     CLAMP,
     launch_bmm_a8w8_mxscale,
@@ -109,6 +110,8 @@ def _project(
     x: torch.Tensor, w: torch.Tensor, xs: torch.Tensor, ws: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if supported(x, w, xs, ws):
+        if (fused := try_mxfp8_relu2(x, w, xs, ws)) is not None:
+            return fused
         return run(x, w, xs, ws)
     up = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
         x, w, xs.view(torch.float8_e8m0fnu), ws, torch.bfloat16
@@ -129,17 +132,25 @@ direct_register_custom_op(
 )
 
 
-def fused_up(mlp, x) -> QuantizedActivation | None:
-    """W1 and its activation as one op, or None if this layer is not eligible."""
-    w1 = mlp.w1
+def uses_aiter_mxfp8(layer: torch.nn.Module) -> bool:
+    """Whether `layer` runs on AiterFlyDSLMxfp8LinearKernel."""
     # Quark and compressed-tensors keep it on the scheme, ModelOpt on the method.
     kernels = [
         getattr(owner, name, None)
-        for owner in (getattr(w1, "scheme", None), getattr(w1, "quant_method", None))
+        for owner in (
+            getattr(layer, "scheme", None),
+            getattr(layer, "quant_method", None),
+        )
         for name in ("ocp_mx_linear", "kernel")
     ]
+    return any(isinstance(k, AiterFlyDSLMxfp8LinearKernel) for k in kernels)
+
+
+def fused_up(mlp, x) -> QuantizedActivation | None:
+    """W1 and its activation as one op, or None if this layer is not eligible."""
+    w1 = mlp.w1
     eligible = (
-        any(isinstance(k, AiterFlyDSLMxfp8LinearKernel) for k in kernels)
+        uses_aiter_mxfp8(w1)
         and isinstance(x, QuantizedActivation)
         and x.quant_key == kMxfp8Dynamic
         and x.orig_dtype == torch.bfloat16

@@ -25,6 +25,7 @@ from vllm.model_executor.layers.utils import (
     rocm_unquantized_gemm_fake,
     rocm_unquantized_gemm_impl,
 )
+from vllm.models.mistral.mistral5.amd.dense_prefetch_gfx950 import try_bf16
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
@@ -1772,7 +1773,9 @@ def try_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    out = try_linear(x, weight)
+    out = try_bf16(x, weight)
+    if out is None:
+        out = try_linear(x, weight)
     return rocm_unquantized_gemm_impl(x, weight) if out is None else out
 
 

@@ -429,3 +429,118 @@ def test_fused_w1_relu2_mxfp8_matches_unfused(rows, n):
         atol=0.0,
         rtol=0.13,
     )
+
+
+def _require_exact_bf16_device():
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx950
+    from vllm.utils.platform_utils import num_compute_units
+
+    if not (
+        on_gfx950() and num_compute_units() == 256 and rocm_aiter_ops.is_tgemm_enabled()
+    ):
+        pytest.skip("requires a 256-CU gfx950 with AITER linear enabled")
+
+
+_EXACT_BF16_ROWS = (12, 16, 24, 32, 48, 64)
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "rows"),
+    [(768, 3072, m) for m in (4, *_EXACT_BF16_ROWS)]
+    + [(3072, 768, m) for m in (4, *_EXACT_BF16_ROWS, *range(72, 129, 8))]
+    + [(3072, 1536, m) for m in (4, 16, 48, 64)]
+    + [(132, 3072, m) for m in _EXACT_BF16_ROWS],
+)
+def test_exact_bf16_linear_matches_rocm_gemm(n, k, rows):
+    """The FlyDSL GEMMs must reproduce `rocm_unquantized_gemm_impl` bit for bit.
+
+    It picks wvSplitK for 4 rows, wvSplitKrc for the `wvsplitkrc` configs and
+    AITER's tuned hipBLASLt GEMM for the rest.
+    """
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_linear
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = try_linear(x, weight)
+    assert actual is not None
+    assert torch.equal(actual, rocm_unquantized_gemm_impl(x, weight))
+
+
+@pytest.mark.parametrize(
+    ("n", "d", "rows"),
+    [(18432, 96, m) for m in (4, 16, 24, 32, 48, 64, *range(72, 129, 8))]
+    + [(9216, 48, 4)],
+)
+def test_exact_bf16_gdp_projections_match_rocm_gemm(n, d, rows):
+    """The fused GDP input projections must reproduce two separate
+    `rocm_unquantized_gemm_impl` calls bit for bit."""
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_gdp
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, 3072, device="cuda", dtype=torch.bfloat16)
+    qkv = torch.randn(n, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
+    decay = torch.randn(d, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
+    pair = try_gdp(x, qkv, decay)
+    assert pair is not None
+    assert torch.equal(pair[0], rocm_unquantized_gemm_impl(x, qkv))
+    assert torch.equal(pair[1], rocm_unquantized_gemm_impl(x, decay))
+
+
+@pytest.mark.parametrize("rows", [40, 64, 72, 128])
+@pytest.mark.parametrize("shape", [(3072, 1536), (3072, 768), (768, 3072), (132, 3072)])
+def test_dense_prefetch_bf16_matches_incumbent(rows, shape):
+    """The prefetching BF16 GEMMs give the bits of the GEMMs they replace."""
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.dense_prefetch_gfx950 import try_bf16
+
+    torch.manual_seed(0)
+    n, k = shape
+    x = torch.randn(rows, k, device="cuda").bfloat16()
+    w = (0.05 * torch.randn(n, k, device="cuda")).bfloat16()
+    out = try_bf16(x, w)
+    if out is None:
+        pytest.skip("this shape keeps its kernel")
+    assert torch.equal(out, rocm_unquantized_gemm_impl(x, w))
+
+
+@pytest.mark.parametrize("rows", [40, 64, 72, 128])
+@pytest.mark.parametrize("shape", [(3072, 4096), (4096, 3072), (12288, 3072)])
+def test_dense_prefetch_mxfp8_matches_incumbent(rows, shape):
+    """The prefetching MXFP8 GEMMs give the bits of AITER's GEMM, and with the
+    ReLU2 epilogue those of the fused W1 kernel."""
+    _require_exact_bf16_device()
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+    from vllm.models.mistral.mistral5.amd.dense_prefetch_gfx950 import (
+        try_mxfp8,
+        try_mxfp8_relu2,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp8_relu2_gfx950 import run
+
+    torch.manual_seed(0)
+    n, k = shape
+    x, xs = mxfp8_e4m3_quantize(torch.randn(rows, k, device="cuda").bfloat16())
+    w, ws = mxfp8_e4m3_quantize((0.05 * torch.randn(n, k, device="cuda")).bfloat16())
+    w = rocm_aiter_ops.shuffle_weight(w)
+    xs, ws = xs.view(torch.uint8), ws.view(torch.float8_e8m0fnu)
+    if n == 3072:
+        ref = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs.view(torch.float8_e8m0fnu), ws, torch.bfloat16
+        )
+        assert torch.equal(try_mxfp8(x, w, xs, ws), ref)
+    else:
+        q, s = try_mxfp8_relu2(x, w, xs, ws)
+        ref_q, ref_s = run(x, w, xs, ws)
+        assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(s, ref_s)
