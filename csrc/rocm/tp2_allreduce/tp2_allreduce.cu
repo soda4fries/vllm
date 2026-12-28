@@ -46,7 +46,7 @@ constexpr uint32_t kTileN16 = 4096;
 
 // One ring slot holds a worst-case coded tile: packed words, base exponents,
 // the raw fourth dword of uncoded groups and a tail of under 256 chunks.
-constexpr size_t kSlotPackedOff = 0;
+[[maybe_unused]] constexpr size_t kSlotPackedOff = 0;
 constexpr size_t kSlotBasesOff = size_t{12} * kTileN16;
 constexpr size_t kSlotSpillOff =
     (kSlotBasesOff + kTileN16 / 4 + 255) & ~size_t{255};
@@ -64,9 +64,10 @@ static_assert(sizeof(BlockFlags) == 64);
 
 constexpr size_t kFlagsBytes = size_t{kMaxBlocks} * sizeof(BlockFlags);
 constexpr size_t kSeqBytes = size_t{kMaxBlocks} * sizeof(uint32_t);
-constexpr uint64_t kSpinMax = 4000000000ULL;
 
 #ifdef TP2_AR_DEVICE_ENABLED
+
+constexpr uint64_t kSpinMax = 4000000000ULL;
 
 __device__ __forceinline__ bool seq_behind(uint32_t flag, uint32_t want) {
   return static_cast<int32_t>(flag - want) < 0;
