@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral 5 decoder and Pixtral wrapper for AMD gfx950 and gfx1151."""
+"""Mistral 5 decoder and Pixtral wrapper for AMD gfx950, gfx1151 and gfx1201."""
 
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
@@ -520,6 +520,35 @@ def prepare_mistral5_weights(
     )
 
 
+# Prefill batches with at least this many rows take the fused gfx1151 graph.
+_WIDE_PREFILL_MIN_ROWS = 256
+
+
+def _use_gfx1151_wide_prefill(vllm_config: VllmConfig) -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        return False
+    model = vllm_config.model_config
+    config = model.hf_text_config
+    # Keep a full batch of speculative decode below the dispatch threshold, so
+    # captured decode graphs never contain the prefill graph.
+    decode_rows = vllm_config.scheduler_config.max_num_seqs * (
+        1 + vllm_config.num_speculative_tokens
+    )
+    return (
+        max(decode_rows, vllm_config.compilation_config.max_cudagraph_capture_size or 0)
+        < _WIDE_PREFILL_MIN_ROWS
+        and vllm_config.parallel_config.pipeline_parallel_size == 1
+        and model.dtype == torch.bfloat16
+        and not getattr(config, "residual_in_fp32", False)
+        and config.num_residual_streams == 3
+        and config.hidden_size == 3072
+    )
+
+
 class Mistral5ForCausalLM(
     nn.Module,
     Mistral5HybridState,
@@ -544,6 +573,19 @@ class Mistral5ForCausalLM(
         self.model = Mistral5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self.wide_prefill: nn.Module | None = None
+        if _use_gfx1151_wide_prefill(vllm_config):
+            from vllm.compilation.backends import set_model_tag
+            from vllm.models.mistral.mistral5.amd.wide_residual_prefill_gfx1151 import (  # noqa: E501
+                WideResidualPrefill,
+            )
+
+            with set_model_tag("mistral5_wide_prefill"):
+                self.wide_prefill = WideResidualPrefill(
+                    vllm_config=vllm_config,
+                    model=self.model,
+                    prefix=maybe_prefix(prefix, "wide_prefill"),
+                )
         use_packed_bf16_gemms(vllm_config, self.model)
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
@@ -647,6 +689,10 @@ class Mistral5ForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if self.wide_prefill is not None and intermediate_tensors is None:
+            inputs = inputs_embeds if inputs_embeds is not None else input_ids
+            if inputs is not None and inputs.shape[0] >= _WIDE_PREFILL_MIN_ROWS:
+                return self.wide_prefill(input_ids, positions, inputs_embeds)
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
@@ -776,6 +822,26 @@ class Mistral5ForConditionalGeneration(  # unref: ignore[unused-class]
             num_physical_experts, num_local_physical_experts
         )
         self._sync_moe_metadata_from_language_model()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors:
+        # Pixtral calls the trunk directly; keep the gfx1151 prefill dispatch.
+        if (
+            self.language_model.wide_prefill is not None
+            and intermediate_tensors is None
+        ):
+            return self.language_model(
+                input_ids, positions, inputs_embeds=inputs_embeds
+            )
+        return super().forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(self._trainer_vision_mapper.apply(weights))

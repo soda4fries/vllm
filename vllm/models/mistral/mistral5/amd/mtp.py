@@ -50,6 +50,7 @@ from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
     check_packed_expert_load,
 )
+from vllm.models.mistral.mistral5.amd.packed_bf16_gfx1151 import use_packed_bf16_gemms
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
     SparseMQAMetadata,
@@ -422,6 +423,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         finally:
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
+        use_packed_bf16_gemms(vllm_config, self.model)
         if _on_rdna():
             mtp_exact_rdna.install(self.model)
             for layer in self.model.layers.values():

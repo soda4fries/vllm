@@ -264,6 +264,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         for parameter in (self.dt_bias, self.A_log, self.o_norm.weight):
             set_weight_attrs(parameter, {"weight_loader": sharded_weight_loader(0)})
 
+        self.gfx1151_prefill = None
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1151
+
+            if (
+                on_gfx1151()
+                and (self.head_k_dim, self.head_v_dim, self.num_householder)
+                == (128, 64, 3)
+                and self.local_k_heads == self.local_v_heads
+            ):
+                from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx1151
+
+                self.gfx1151_prefill = gdp_prefill_gfx1151
+
         self.gfx1201_prefill = None
         if current_platform.is_rocm():
             from vllm.platforms.rocm import on_gfx1201
@@ -423,6 +437,28 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         conv_state, conv_weight = self._conv_state_and_weight()
         num_decodes = metadata.num_decode_tokens
+        if (
+            self.gfx1151_prefill is not None
+            and not num_decodes
+            and not metadata.num_spec_decodes
+        ):
+            n = metadata.num_prefills
+            end = metadata.num_prefill_tokens
+            g, beta = self._gates(gate_logits[:end])
+            if self.gfx1151_prefill.try_gdp_conv_prefill(
+                mixed_qkv[:end],
+                conv_weight,
+                conv_state,
+                g,
+                beta,
+                self.kv_cache[1],
+                prefill_slots[:n],
+                has_state[:n],
+                prefill_starts[: n + 1],
+                output[:end],
+            ):
+                output[end:].zero_()
+                return
         separate_conv = metadata.convolve_decodes_separately
         first_conv = num_decodes if separate_conv else 0
         mixed_conv = causal_conv1d_fn(
@@ -462,10 +498,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         g, beta = self._gates(gate_logits[num_decodes:prefill_end])
         args = (q, k, v, g, beta, initial_state, prefill_starts)
-        if self.gfx1201_prefill is not None and (
-            self.gfx1201_prefill.can_use_gdp_prefill(*args)
-        ):
-            result, final_state = self.gfx1201_prefill.gdp_prefill(*args)
+        rdna_prefill = self.gfx1151_prefill or self.gfx1201_prefill
+        if rdna_prefill is not None and rdna_prefill.can_use_gdp_prefill(*args):
+            result, final_state = rdna_prefill.gdp_prefill(*args)
         else:
             assert metadata.non_spec_query_lens_cpu is not None
             result, final_state = gated_delta_net_prefill(

@@ -10,12 +10,9 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import VllmConfig
-from vllm.distributed import (
-    get_tensor_model_parallel_rank,
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
-)
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -32,8 +29,9 @@ from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk imp
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.models.mistral.mistral5.amd import moe_overlap_gfx1201 as overlap_ops
+from vllm.models.mistral.mistral5.amd import tp2_comm_gfx1201 as tp2_comm
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 from vllm.platforms import current_platform
@@ -144,7 +142,7 @@ def _tp2_route(
     packed = torch.cat((weights.view(torch.int32), ids), dim=1)
     if packed.shape[0] < count:
         packed = torch.nn.functional.pad(packed, (0, 0, 0, 1))
-    full = tensor_model_parallel_all_gather(packed, dim=0)[:rows]
+    full = tp2_comm.all_gather(packed, dim=0)[:rows]
     return full[:, :topk].contiguous().view(torch.float32), full[:, topk:].contiguous()
 
 
@@ -271,6 +269,8 @@ class MistralLatentMoE(nn.Module):
         self.merge_reductions = (
             self.merge_reductions and self.experts.moe_config.skip_final_all_reduce
         )
+        if self.merge_reductions:
+            tp2_comm.install()
         # With merged reductions, the two ranks split the gate and routing of
         # NemoChonk-Nano prefill batches (see _tp2_route).
         self.tp2_router = (
@@ -350,9 +350,7 @@ class MistralLatentMoE(nn.Module):
             overlap_ops.join(self, local)
             routed = local
         if self.merge_reductions:
-            merged = tensor_model_parallel_all_reduce(
-                torch.cat((routed.flatten(), shared.flatten()))
-            )
+            merged = tp2_comm.reduce_pair(routed, shared)
             routed = merged[: routed.numel()].view_as(routed)
             shared = merged[routed.numel() :].view_as(shared)
         routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))

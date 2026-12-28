@@ -701,9 +701,36 @@ def test_tp2_route_matches_replicated_route(monkeypatch, rows):
     monkeypatch.setattr(
         moe_mod, "get_tensor_model_parallel_rank", lambda: state["rank"]
     )
-    monkeypatch.setattr(moe_mod, "tensor_model_parallel_all_gather", all_gather)
+    monkeypatch.setattr(moe_mod.tp2_comm, "all_gather", all_gather)
     moe_mod._tp2_route(hidden, x, 10, True, gate=gate, route=route)
     state["rank"] = 0
     weights, ids = moe_mod._tp2_route(hidden, x, 10, True, gate=gate, route=route)
     assert torch.equal(ids, expected[1])
     assert torch.equal(weights, expected[0])
+
+
+def test_tp2_comm_falls_back_to_the_tp_communicator(monkeypatch):
+    """Without the gfx1201 TP2 kernels, the pair reduce and the gather use
+    the TP group's collectives."""
+    from types import SimpleNamespace
+
+    from vllm.models.mistral.mistral5.amd import tp2_comm_gfx1201 as tp2_comm
+
+    tp2_comm.install.cache_clear()
+    monkeypatch.setattr(
+        tp2_comm,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1, device_communicator=None),
+    )
+    monkeypatch.setattr(tp2_comm, "tensor_model_parallel_all_reduce", lambda t: 2 * t)
+    monkeypatch.setattr(
+        tp2_comm, "tensor_model_parallel_all_gather", lambda t, dim: t.repeat(2, 1)
+    )
+    try:
+        x, rest = torch.randn(2, 3), torch.randn(4)
+        assert torch.equal(
+            tp2_comm._reduce_pair(x, rest), 2 * torch.cat((x.flatten(), rest))
+        )
+        assert torch.equal(tp2_comm.all_gather(x, 0), x.repeat(2, 1))
+    finally:
+        tp2_comm.install.cache_clear()
