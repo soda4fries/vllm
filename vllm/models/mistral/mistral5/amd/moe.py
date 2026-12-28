@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -19,9 +20,10 @@ from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk imp
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
+from vllm.platforms import current_platform
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -126,6 +128,19 @@ class MistralLatentMoE(nn.Module):
             force_fp32_compute=True,
             prefix=f"{prefix}.gate",
         )
+        if (
+            current_platform.is_device_capability((11, 5))
+            and (hidden_size, num_experts) == (3072, 512)
+            and type(self.gate.quant_method) is UnquantizedLinearMethod
+            and self.gate.weight.dtype == torch.float32
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            # GateLinear runs the FP32 router through its quant method here.
+            from vllm.models.mistral.mistral5.amd.router_gfx1151 import (
+                Gfx1151RouterMethod,
+            )
+
+            self.gate.quant_method = Gfx1151RouterMethod()
         self.router_biases = (
             nn.Parameter(torch.empty(num_experts, dtype=torch.float32))
             if getattr(config, "use_load_balancing_bias", True)
