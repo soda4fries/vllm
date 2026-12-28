@@ -6,6 +6,10 @@ Bit-identical to AITER's two-stage custom all-reduce, and safe under graph
 capture without buffer registration.
 """
 
+import contextlib
+from collections.abc import Iterator
+from contextvars import ContextVar
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -14,6 +18,18 @@ from vllm import _custom_ops as ops
 
 MIN_BYTES = 4 * 1024**2
 MAX_BYTES = 96 * 1024**2
+
+_NARROW: ContextVar[int | None] = ContextVar("tp2_large_narrow", default=None)
+
+
+@contextlib.contextmanager
+def leave_cus_free(inp: torch.Tensor) -> Iterator[None]:
+    """Reduce `inp` on a quarter of the blocks, beside overlapped compute."""
+    token = _NARROW.set(inp.data_ptr())
+    try:
+        yield
+    finally:
+        _NARROW.reset(token)
 
 
 class TP2LargeAllReduce:
@@ -41,7 +57,8 @@ class TP2LargeAllReduce:
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(inp)
-        ops.tp2_ar_all_reduce(self._ptr, inp, out, 128, 512)
+        blocks, threads = (32, 256) if _NARROW.get() == inp.data_ptr() else (128, 512)
+        ops.tp2_ar_all_reduce(self._ptr, inp, out, blocks, threads)
         return out
 
     def fused_add_rms_norm(
