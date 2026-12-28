@@ -252,3 +252,61 @@ def test_gfx950_prefill_matches_triton(lengths: list[int], heads: int) -> None:
     assert torch.equal(output, expected)
     assert torch.equal(ssm_state, expected_ssm)
     assert torch.equal(conv_state, expected_conv)
+
+
+@needs_rocm
+@pytest.mark.parametrize("heads", [12, 24])
+@pytest.mark.parametrize("speculative", [False, True])
+@torch.inference_mode()
+def test_gfx950_decode_step_matches_fla(
+    monkeypatch: pytest.MonkeyPatch, heads: int, speculative: bool
+) -> None:
+    """The decode step follows the FLA recurrence; the window kernel its bits."""
+    from vllm.models.mistral.mistral5.amd import gdp_decode_gfx950 as step
+
+    torch.manual_seed(0)
+    nseq, window = 6, 4 if speculative else 1
+    tokens = nseq * window
+    qkv = torch.randn(tokens, heads * 704, device="cuda", dtype=torch.bfloat16)
+    gates = torch.randn(tokens, heads * 4, device="cuda", dtype=torch.bfloat16)
+    a_log = 0.3 * torch.randn(heads, device="cuda")
+    dt_bias = torch.randn(heads, device="cuda")
+    pool = 0.05 * torch.randn(1 + nseq * window, heads, 64, 128, device="cuda")
+    slots = torch.arange(1, 1 + tokens, device="cuda", dtype=torch.int32)
+    slots = slots.view(nseq, window)
+    starts = torch.arange(0, tokens + 1, window, device="cuda", dtype=torch.int32)
+    accepted = (
+        torch.randint(1, window + 1, (nseq,), device="cuda", dtype=torch.int32)
+        if speculative
+        else None
+    )
+
+    def run(state: torch.Tensor) -> torch.Tensor:
+        out = qkv.new_empty(tokens, heads, 64)
+        step.gdp_step(qkv, gates, a_log, dt_bias, state, slots, out, starts, accepted)
+        return out
+
+    expected_state = pool.clone()
+    q, k, v = qkv.split([heads * 128, heads * 384, heads * 192], dim=-1)
+    decay, beta = gates.split([heads, heads * 3], dim=-1)
+    expected = gdp.gated_delta_net_decode(
+        q.unflatten(-1, (heads, 128)),
+        k.unflatten(-1, (heads, 3, 128)),
+        v.unflatten(-1, (heads, 3, 64)),
+        gdp.compute_log_decay(a_log, decay, dt_bias, None),
+        beta.unflatten(-1, (heads, 3)).float().sigmoid(),
+        expected_state,
+        slots,
+        starts,
+        accepted,
+    )
+    triton_state = pool.clone()
+    with monkeypatch.context() as m:
+        m.setattr(step.window, "supported", lambda *args: False)
+        triton_out = run(triton_state)
+    torch.testing.assert_close(triton_out, expected, atol=8e-4, rtol=4e-3)
+    torch.testing.assert_close(triton_state, expected_state, atol=2e-3, rtol=1e-2)
+    if speculative:
+        window_state = pool.clone()
+        assert torch.equal(run(window_state), triton_out)
+        assert torch.equal(window_state, triton_state)

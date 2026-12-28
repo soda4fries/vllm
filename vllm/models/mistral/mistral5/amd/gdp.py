@@ -233,6 +233,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx950
 
             self.gfx950_prefill = gdp_prefill_gfx950
+        # Decode batches with this head geometry run the gfx950 decode step.
+        self.gfx950_decode = None
+        if (
+            self.local_k_heads == self.local_v_heads
+            and (self.head_k_dim, self.head_v_dim) == (128, 64)
+            and self.num_householder == 3
+            and self.decay_lower_bound is None
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            from vllm.models.mistral.mistral5.amd import gdp_decode_gfx950
+
+            self.gfx950_decode = gdp_decode_gfx950
 
         self.q_dim = num_key_heads * self.head_k_dim
         self.k_dim = self.q_dim * self.num_householder
@@ -388,6 +400,25 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 max_query_len=slots.size(1),
                 out=torch.empty_like(mixed_qkv),
             )
+        tokens = mixed_qkv.shape[0]
+        if (
+            self.gfx950_decode is not None
+            and 0 < tokens <= self.gfx950_decode.MAX_DECODE_TOKENS
+            and (accepted is not None or slots.shape == (tokens, 1))
+        ):
+            output = mixed_qkv.new_empty(tokens, self.local_v_heads, self.head_v_dim)
+            self.gfx950_decode.gdp_step(
+                mixed_qkv,
+                gate_logits,
+                self.A_log,
+                self.dt_bias,
+                self.kv_cache[1],
+                slots,
+                output,
+                starts,
+                accepted,
+            )
+            return output
         q, k, v = self._split_qkv(mixed_qkv)
         g, beta = self._gates(gate_logits)
         return gated_delta_net_decode(
