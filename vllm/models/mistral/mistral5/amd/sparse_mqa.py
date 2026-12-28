@@ -236,6 +236,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
         self.decode_kernel = self.kernel
+        self.token_decode = None
         if self.is_fp8:
             vllm_config = get_current_vllm_config()
             if (
@@ -248,6 +249,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
 
                 self.kernel = fp8_prefill.sparse_mqa_fp8_fwd
                 self.decode_kernel = hip_sparse_mqa_fp8_decode
+                from vllm.models.mistral.mistral5.amd import (
+                    sparse_mqa_fp8_token_decode_gfx950 as token_decode,
+                )
+
+                token_decode.zero_row()  # Allocate outside graph pools.
+                self.token_decode = token_decode
             config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0)
@@ -293,11 +300,29 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
+        token_to_req = attn_metadata.token_to_req[:tokens]
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
+        table = attn_metadata.block_table
+        if (
+            self.token_decode is not None
+            and attn_metadata.is_decode
+            and self.token_decode.supported(query, topk, token_to_req, table, output)
+        ):
+            return self.token_decode.token_sparse_mqa_fp8_decode(
+                query,
+                rows,
+                topk,
+                token_to_req,
+                table,
+                page_size,
+                block_stride,
+                self.scale,
+                output,
+            )
         indices, counts = triton_convert_req_index_to_global_index(
-            attn_metadata.token_to_req[:tokens],
-            attn_metadata.block_table,
+            token_to_req,
+            table,
             topk,
             BLOCK_SIZE=page_size,
             BLOCK_STRIDE_ROWS=block_stride,

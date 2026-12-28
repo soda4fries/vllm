@@ -328,3 +328,128 @@ def test_hip_fp8_decode_matches_triton_and_replays(tokens: int):
     indices.copy_(saved_indices)
     graph.replay()
     assert torch.equal(out, saved)
+
+
+@pytest.mark.parametrize("tokens", [72, 127, 128])
+def test_token_fp8_decode_matches_hip_decode(tokens: int):
+    """The fused kernel must reproduce the two-split HIP decode bit for bit."""
+    from vllm.models.mistral.mistral5.amd import (
+        sparse_mqa_fp8_token_decode_gfx950 as token_decode,
+    )
+    from vllm.models.mistral.mistral5.amd.sparse_mqa import hip_sparse_mqa_fp8_decode
+
+    torch.manual_seed(17)
+    token_decode.zero_row()
+    page, stride, topk = 1280, 1536, 2048
+    requests = torch.arange(tokens, device="cuda", dtype=torch.int32) // 2
+    table = torch.zeros((tokens, 103), device="cuda", dtype=torch.int32)
+    rows = torch.zeros(
+        (2 * tokens * stride, FP8_ROW_BYTES), device="cuda", dtype=torch.uint8
+    )
+    q = torch.empty((tokens, 16, 256), device="cuda", dtype=torch.bfloat16)
+    positions = torch.empty((tokens, topk), device="cuda", dtype=torch.int32)
+    expected, actual = torch.empty_like(q), torch.empty_like(q)
+
+    def fill(low: int, high: int):
+        q.normal_()
+        lens = torch.randint(low, high + 1, (tokens, 1), device="cuda")
+        order = torch.arange(topk, device="cuda", dtype=torch.int32)
+        positions.copy_(torch.where(order < lens, order, -1))
+        table[:, :2] = torch.randperm(2 * tokens, device="cuda").view(tokens, 2)
+        rows[:, :512].random_(0, 127)
+        scales = rows[:, 512:].view(torch.float32)
+        scales.copy_(2.0 ** torch.randint(-10, -5, scales.shape, device="cuda"))
+
+    def run_hip():
+        indices, counts = triton_convert_req_index_to_global_index(
+            requests,
+            table,
+            positions,
+            BLOCK_SIZE=page,
+            BLOCK_STRIDE_ROWS=stride,
+            NUM_TOPK_TOKENS=topk,
+            return_valid_counts=True,
+        )
+        args = (q, rows.unsqueeze(1), indices.unsqueeze(1), 1 / 16)
+        hip_sparse_mqa_fp8_decode(*args, topk_length=counts, out=expected)
+
+    def run_fused():
+        assert token_decode.supported(q, positions, requests, table, actual)
+        token_decode.token_sparse_mqa_fp8_decode(
+            q, rows, positions, requests, table, page, stride, 1 / 16, actual
+        )
+
+    fill(1024, 1536)
+    run_hip()
+    run_fused()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_hip()
+        run_fused()
+    for bounds in ((1, 40), (1000, 1030), (1024, 1536), (1500, 2048)):
+        fill(*bounds)
+        actual.fill_(7)
+        graph.replay()
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+
+
+@pytest.mark.parametrize("gaps", [(120, 126), (126, 134), (129, 134), (128, 160)])
+def test_token_fp8_decode_matches_hip_decode_on_subnormal_weights(gaps):
+    """Keys far below the maximum get weights that BF16 holds as subnormals.
+
+    In each group of eight keys two large values cancel, so the accumulator keeps
+    only the small ones and shows every bit that the MFMA alignment drops.
+    """
+    from vllm.models.mistral.mistral5.amd import (
+        sparse_mqa_fp8_token_decode_gfx950 as token_decode,
+    )
+    from vllm.models.mistral.mistral5.amd.sparse_mqa import hip_sparse_mqa_fp8_decode
+
+    torch.manual_seed(23)
+    token_decode.zero_row()
+    tokens, page, topk = 128, 1280, 2048
+    requests = torch.arange(tokens, device="cuda", dtype=torch.int32) // 2
+    table = torch.arange(tokens, device="cuda", dtype=torch.int32).view(-1, 2)
+    cache = torch.zeros((tokens, page, FP8_ROW_BYTES), device="cuda", dtype=torch.uint8)
+    slots = torch.arange(tokens * page, device="cuda")
+    first = slots[:: 2 * page]
+    sign = torch.randn(256, device="cuda").sign()
+    heads = 1 + torch.arange(16, device="cuda")[:, None] % 4 / 128
+    q = (sign * heads).expand(tokens, 16, 256).to(torch.bfloat16).contiguous()
+    order = torch.arange(topk, device="cuda", dtype=torch.int32)
+    low, high = gaps
+    for _ in range(4):
+        gap = low + (high - low) * torch.rand(len(slots), 1, device="cuda")
+        noise = 1 + 0.3 * torch.randn(len(slots), 256, device="cuda")
+        key = -gap * (16 / 1.4426950408889634 / 256) * sign * noise
+        small = 2.0 ** torch.randint(-17, -5, (len(slots), 1), device="cuda")
+        value = (
+            8 * torch.randn_like(key) * torch.where(slots[:, None] % 8 < 2, 1, small)
+        )
+        key[1::8], value[1::8] = key[::8], -value[::8]
+        key[first], value[first] = 0, 0
+        write_fp8_rows(key.to(torch.bfloat16), value.to(torch.bfloat16), cache, slots)
+        rows = cache.view(-1, FP8_ROW_BYTES)
+        lens = torch.randint(2, topk + 1, (tokens, 1), device="cuda")
+        positions = torch.where(order < lens, order, -1).int()
+        expected, actual = torch.empty_like(q), torch.empty_like(q)
+        indices, counts = triton_convert_req_index_to_global_index(
+            requests,
+            table,
+            positions,
+            BLOCK_SIZE=page,
+            BLOCK_STRIDE_ROWS=page,
+            NUM_TOPK_TOKENS=topk,
+            return_valid_counts=True,
+        )
+        hip_sparse_mqa_fp8_decode(
+            q,
+            rows.unsqueeze(1),
+            indices.unsqueeze(1),
+            1 / 16,
+            topk_length=counts,
+            out=expected,
+        )
+        args = (q, rows, positions, requests, table, page, page, 1 / 16, actual)
+        token_decode.token_sparse_mqa_fp8_decode(*args)
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
