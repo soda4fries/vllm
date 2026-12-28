@@ -37,6 +37,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
@@ -46,6 +47,20 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.attention.backends.registry import register_backend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+
+def hip_sparse_mqa_fp8_decode(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    *,
+    topk_length: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """FP8 sparse MQA whose reduction order depends only on the batch shape."""
+    torch.ops._C.sparse_mqa_fp8_decode(q, kv, indices, topk_length, out, sm_scale)
+    return out
 
 
 class MistralSparseMQABackend(AttentionBackend):
@@ -125,6 +140,7 @@ class SparseMQAMetadata(AttentionMetadata):
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     token_to_req: torch.Tensor
+    is_decode: bool
 
 
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
@@ -139,6 +155,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.max_decode_len = max_decode_query_len(vllm_config)
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -157,6 +174,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             cm.block_table_tensor,
             cm.slot_mapping,
             cm.token_to_req_indices(self.token_to_req_buffer),
+            cm.max_query_len <= self.max_decode_len,
         )
 
     def update_block_table(
@@ -217,6 +235,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kernel = (
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
+        self.decode_kernel = self.kernel
         if self.is_fp8:
             vllm_config = get_current_vllm_config()
             if (
@@ -228,6 +247,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 )
 
                 self.kernel = fp8_prefill.sparse_mqa_fp8_fwd
+                self.decode_kernel = hip_sparse_mqa_fp8_decode
             config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0)
@@ -284,7 +304,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             NUM_TOPK_TOKENS=topk.shape[1],
             return_valid_counts=True,
         )
-        self.kernel(
+        kernel = self.decode_kernel if attn_metadata.is_decode else self.kernel
+        kernel(
             query,
             rows.unsqueeze(1),
             indices.unsqueeze(1),

@@ -832,6 +832,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "Building fused KDA chunk for HIP archs: ${FUSED_KDA_CHUNK_HIP_ARCHS}")
     endif()
 
+    # Mistral 5 FP8 sparse MQA decode uses gfx950-only conversions and LDS
+    # transpose reads.
+    if(VLLM_GPU_ARCHES MATCHES "gfx950")
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/mistral5/sparse_mqa_fp8_decode_rocm.cu")
+      list(APPEND VLLM_STABLE_EXT_DEFINES VLLM_ENABLE_SPARSE_MQA_GFX950=1)
+    endif()
+
     # Octave KV cache (store, decode, rotation, prefill): only built for the
     # validated architectures, gfx1100 (RDNA3), gfx1150/gfx1151 (RDNA3.5) and
     # gfx942 (MI300).

@@ -465,6 +465,14 @@ void fused_gdn_decode_post_conv_mtp(
 
 #endif
 
+#ifdef VLLM_ENABLE_SPARSE_MQA_GFX950
+void sparse_mqa_fp8_decode(torch::stable::Tensor const& q,
+                           torch::stable::Tensor const& kv,
+                           torch::stable::Tensor const& indices,
+                           torch::stable::Tensor const& counts,
+                           torch::stable::Tensor& out, double sm_scale);
+#endif
+
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
 void fused_kda_prologue(
     torch::stable::Tensor const& q, torch::stable::Tensor const& k,

@@ -591,6 +591,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_SPARSE_MQA_GFX950
+  ops.def(
+      "sparse_mqa_fp8_decode(Tensor q, Tensor kv, Tensor indices, "
+      "Tensor counts, Tensor! out, float sm_scale) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
   ops.def(
       "fused_kda_prologue("
@@ -974,6 +980,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 #ifdef VLLM_ENABLE_FUSED_GDN_DECODE
   ops.impl("fused_gdn_decode_post_conv_mtp",
            TORCH_BOX(&fused_gdn_decode_post_conv_mtp));
+#endif
+
+#ifdef VLLM_ENABLE_SPARSE_MQA_GFX950
+  ops.impl("sparse_mqa_fp8_decode", TORCH_BOX(&sparse_mqa_fp8_decode));
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK

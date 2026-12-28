@@ -296,3 +296,35 @@ def test_fp8_flydsl_prefill_matches_triton(tokens: int, counted: bool):
     )
     for a, e in zip(actual, expected):
         assert torch.equal(a, e)
+
+
+# 4 and 64 tokens take 16 and 4 splits, 160 tokens one split with XCD grouping.
+@pytest.mark.parametrize("tokens", [4, 64, 160])
+def test_hip_fp8_decode_matches_triton_and_replays(tokens: int):
+    from vllm.models.mistral.mistral5.amd.sparse_mqa import hip_sparse_mqa_fp8_decode
+
+    torch.manual_seed(17)
+    cache = torch.empty((32, 64, FP8_ROW_BYTES), dtype=torch.uint8, device="cuda")
+    k = torch.randn(2048, 256, device="cuda", dtype=torch.bfloat16)
+    write_fp8_rows(k, torch.randn_like(k), cache, torch.arange(2048, device="cuda"))
+    q = torch.randn(tokens, 16, 256, device="cuda", dtype=torch.bfloat16)
+    indices = torch.randint(2048, (tokens, 1, 2048), dtype=torch.int32, device="cuda")
+    counts = torch.full((tokens,), 2048, dtype=torch.int32, device="cuda")
+    counts[:2] = torch.tensor([0, 17], device="cuda")
+    indices[2, :, :2] = -1
+    args = q, cache.view(-1, 1, FP8_ROW_BYTES), indices, 256**-0.5
+    expected = triton_sparse_mqa_fp8_fwd(*args, topk_length=counts)[0]
+    out = torch.empty_like(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        hip_sparse_mqa_fp8_decode(*args, topk_length=counts, out=out)
+    graph.replay()
+    torch.testing.assert_close(out, expected, atol=0.002, rtol=0.012)
+    assert not out[0].count_nonzero().item()
+    saved, saved_indices = out.clone(), indices.clone()
+    indices.fill_(-1)
+    graph.replay()
+    assert not out.count_nonzero().item()
+    indices.copy_(saved_indices)
+    graph.replay()
+    assert torch.equal(out, saved)
