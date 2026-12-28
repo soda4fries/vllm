@@ -249,6 +249,69 @@ def test_text_only_mtp_graph_replay_reads_updated_embeddings():
         torch.testing.assert_close(out, expected)
 
 
+def _require_exact_bf16_device():
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx950
+    from vllm.utils.platform_utils import num_compute_units
+
+    if not (
+        on_gfx950() and num_compute_units() == 256 and rocm_aiter_ops.is_tgemm_enabled()
+    ):
+        pytest.skip("requires a 256-CU gfx950 with AITER linear enabled")
+
+
+_EXACT_BF16_ROWS = (12, 16, 24, 32, 48, 64)
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "rows"),
+    [(768, 3072, m) for m in (4, *_EXACT_BF16_ROWS)]
+    + [(3072, 768, m) for m in (4, *_EXACT_BF16_ROWS, *range(72, 129, 8))]
+    + [(3072, 1536, m) for m in (4, 16, 48, 64)]
+    + [(132, 3072, m) for m in _EXACT_BF16_ROWS],
+)
+def test_exact_bf16_linear_matches_rocm_gemm(n, k, rows):
+    """The FlyDSL GEMMs must reproduce `rocm_unquantized_gemm_impl` bit for bit.
+
+    It picks wvSplitK for 4 rows, wvSplitKrc for the `wvsplitkrc` configs and
+    AITER's tuned hipBLASLt GEMM for the rest.
+    """
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_linear
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = try_linear(x, weight)
+    assert actual is not None
+    assert torch.equal(actual, rocm_unquantized_gemm_impl(x, weight))
+
+
+@pytest.mark.parametrize(
+    ("n", "d", "rows"),
+    [(18432, 96, m) for m in (4, 16, 24, 32, 48, 64, *range(72, 129, 8))]
+    + [(9216, 48, 4)],
+)
+def test_exact_bf16_gdp_projections_match_rocm_gemm(n, d, rows):
+    """The fused GDP input projections must reproduce two separate
+    `rocm_unquantized_gemm_impl` calls bit for bit."""
+    _require_exact_bf16_device()
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_gdp
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, 3072, device="cuda", dtype=torch.bfloat16)
+    qkv = torch.randn(n, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
+    decay = torch.randn(d, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
+    pair = try_gdp(x, qkv, decay)
+    assert pair is not None
+    assert torch.equal(pair[0], rocm_unquantized_gemm_impl(x, qkv))
+    assert torch.equal(pair[1], rocm_unquantized_gemm_impl(x, decay))
+
+
 def _on_gfx950() -> bool:
     if not current_platform.is_rocm():
         return False
@@ -396,6 +459,26 @@ def test_fused_wide_residual_init_replicates_and_reads():
     )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_tp2_full_table_embedding_matches_vocab_parallel_sum():
+    """The full-table lookup equals the TP2 masked lookup plus all-reduce."""
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral5.amd.tp2_embedding_gfx950 import K, V, lookup
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    table = torch.randn((V, K), generator=gen, device="cuda").bfloat16()
+    table[7, ::3] = -0.0
+    ids = torch.randint(0, V, (257,), generator=gen, device="cuda", dtype=torch.int32)
+    ids[:4] = torch.tensor([7, -1, V, V - 1], dtype=torch.int32)
+
+    # Each rank's masked half is the row or +0, so the sum maps -0 to +0.
+    ok = (ids >= 0) & (ids < V)
+    rows = table[ids.clamp(0, V - 1).long()] * ok[:, None]
+    expected = rows + torch.zeros_like(rows)
+    out = lookup(ids, table)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
 @pytest.mark.skipif(not _on_gfx950(), reason="requires gfx950")
 @pytest.mark.parametrize("rows", [1, 16, 33, 72, 128])
 @pytest.mark.parametrize("n", [4096, 12288])
@@ -429,69 +512,6 @@ def test_fused_w1_relu2_mxfp8_matches_unfused(rows, n):
         atol=0.0,
         rtol=0.13,
     )
-
-
-def _require_exact_bf16_device():
-    if not current_platform.is_rocm():
-        pytest.skip("requires ROCm")
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.platforms.rocm import on_gfx950
-    from vllm.utils.platform_utils import num_compute_units
-
-    if not (
-        on_gfx950() and num_compute_units() == 256 and rocm_aiter_ops.is_tgemm_enabled()
-    ):
-        pytest.skip("requires a 256-CU gfx950 with AITER linear enabled")
-
-
-_EXACT_BF16_ROWS = (12, 16, 24, 32, 48, 64)
-
-
-@pytest.mark.parametrize(
-    ("n", "k", "rows"),
-    [(768, 3072, m) for m in (4, *_EXACT_BF16_ROWS)]
-    + [(3072, 768, m) for m in (4, *_EXACT_BF16_ROWS, *range(72, 129, 8))]
-    + [(3072, 1536, m) for m in (4, 16, 48, 64)]
-    + [(132, 3072, m) for m in _EXACT_BF16_ROWS],
-)
-def test_exact_bf16_linear_matches_rocm_gemm(n, k, rows):
-    """The FlyDSL GEMMs must reproduce `rocm_unquantized_gemm_impl` bit for bit.
-
-    It picks wvSplitK for 4 rows, wvSplitKrc for the `wvsplitkrc` configs and
-    AITER's tuned hipBLASLt GEMM for the rest.
-    """
-    _require_exact_bf16_device()
-    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
-    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_linear
-
-    torch.manual_seed(0)
-    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
-    actual = try_linear(x, weight)
-    assert actual is not None
-    assert torch.equal(actual, rocm_unquantized_gemm_impl(x, weight))
-
-
-@pytest.mark.parametrize(
-    ("n", "d", "rows"),
-    [(18432, 96, m) for m in (4, 16, 24, 32, 48, 64, *range(72, 129, 8))]
-    + [(9216, 48, 4)],
-)
-def test_exact_bf16_gdp_projections_match_rocm_gemm(n, d, rows):
-    """The fused GDP input projections must reproduce two separate
-    `rocm_unquantized_gemm_impl` calls bit for bit."""
-    _require_exact_bf16_device()
-    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
-    from vllm.models.mistral.mistral5.amd.flydsl_exact_bf16 import try_gdp
-
-    torch.manual_seed(0)
-    x = torch.randn(rows, 3072, device="cuda", dtype=torch.bfloat16)
-    qkv = torch.randn(n, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
-    decay = torch.randn(d, 3072, device="cuda", dtype=torch.bfloat16) / 3072**0.5
-    pair = try_gdp(x, qkv, decay)
-    assert pair is not None
-    assert torch.equal(pair[0], rocm_unquantized_gemm_impl(x, qkv))
-    assert torch.equal(pair[1], rocm_unquantized_gemm_impl(x, decay))
 
 
 @pytest.mark.parametrize("rows", [40, 64, 72, 128])
