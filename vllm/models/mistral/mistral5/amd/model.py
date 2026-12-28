@@ -306,13 +306,15 @@ class Mistral5DecoderLayer(nn.Module):
         normed = self.attention_wide_residual.read_normed(
             residual_streams, self.input_layernorm
         )
-        shortcut = None
+        shortcut = local = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
             shortcut = self.mlp.shortcut_wide_residual.read_normed(
                 residual_streams, self.mlp.shortcut_norm
             )
+            if self.mlp.overlap:
+                local = self.mlp.fork(shortcut)
 
         if isinstance(self.self_attn, MistralGDPAttention):
             update = self.self_attn(positions, normed)
@@ -329,7 +331,7 @@ class Mistral5DecoderLayer(nn.Module):
         )
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
-            routed, shared = self.mlp(ffn_input, shortcut, shortcut)
+            routed, shared = self.mlp(ffn_input, shortcut, shortcut, local)
             update = routed + shared
         else:
             update = self.mlp(ffn_input)

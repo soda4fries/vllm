@@ -10,14 +10,17 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEFactory,
+    GateLinear,
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
@@ -29,10 +32,12 @@ from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk imp
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.models.mistral.mistral5.amd import moe_overlap_gfx1201 as overlap_ops
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import aux_stream
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -281,6 +286,28 @@ class MistralLatentMoE(nn.Module):
             self.experts.router.custom_routing_function = partial(
                 _tp2_route, gate=self.gate, route=custom_router
             )
+        # With merged reductions, decode steps of the wide-residual layers run
+        # the routed experts beside the mixer (see moe_overlap_gfx1201). BF16
+        # experts would share the mixer's workspace, so only MXFP4 forks.
+        self.overlap = (
+            self.merge_reductions
+            and has_shortcut
+            and uses_wide_residual
+            and not parallel.use_ubatching
+            and parallel.prefill_context_parallel_size == 1
+            and not isinstance(
+                self.experts.routed_experts.quant_method, UnquantizedFusedMoEMethod
+            )
+        )
+        if self.overlap:
+            self.latent_size = latent_size
+            self.name = prefix
+            layers = vllm_config.compilation_config.static_forward_context
+            if prefix in layers:
+                raise ValueError(f"Duplicate layer name: {prefix}")
+            layers[prefix] = self
+            self.side = aux_stream()
+            self.start, self.done = torch.cuda.Event(), torch.cuda.Event()
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
@@ -290,20 +317,38 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results and not self.merge_reductions,
         )
 
-    def forward(
+    def local_route(
         self,
-        ffn_input: torch.Tensor | QuantizedActivation,
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
+        """Routed experts' latent output, unreduced with merged reductions."""
         if self.tp2_router:
             # _tp2_route applies the gate inside the MoE op.
             router_logits = router_input
         else:
             router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-        routed = self.experts(routed_input, router_logits)
-        shared = self.shared_experts(ffn_input)
+        return self.experts(routed_input, router_logits)
+
+    def fork(self, shortcut: torch.Tensor) -> torch.Tensor:
+        """Start the routed experts on `shortcut`; pass the result as `local`."""
+        return overlap_ops.fork(self, shortcut)
+
+    def forward(
+        self,
+        ffn_input: torch.Tensor | QuantizedActivation,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+        local: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if local is None:
+            routed = self.local_route(router_input, down_proj_input)
+            shared = self.shared_experts(ffn_input)
+        else:
+            shared = self.shared_experts(ffn_input)
+            overlap_ops.join(self, local)
+            routed = local
         if self.merge_reductions:
             merged = tensor_model_parallel_all_reduce(
                 torch.cat((routed.flatten(), shared.flatten()))
