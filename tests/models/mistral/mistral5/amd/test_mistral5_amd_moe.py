@@ -278,7 +278,7 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     workspace_init, monkeypatch, tp, topk, tokens, invariant
 ):
     if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
-        pytest.skip("MXFP4 experts require ROCm gfx950 or gfx1151")
+        pytest.skip("MXFP4 experts require ROCm gfx950, gfx1151 or gfx1201")
 
     import vllm.envs as envs
     from tests.kernels.moe.modular_kernel_tools.common import (
@@ -369,22 +369,180 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
-@torch.inference_mode()
-def test_gfx1151_router_matches_single_row_fp32_gemm():
-    """Each row's logits are the FP32 GEMM's bits for that row alone."""
-    from vllm.models.mistral.mistral5.amd import router_gfx1151 as router
-
+@pytest.mark.parametrize("tokens", [1, 3, 5, 17, 48, 49])
+def test_gfx1151_decode_experts_match_reference(workspace_init, tokens):
+    """NemoChonk-Nano's TP1 shape: BF16-activation decode up to 48 tokens,
+    the MXFP8 Triton experts above."""
     if not current_platform.is_device_capability((11, 5)):
         pytest.skip("requires gfx1151")
+    from tests.kernels.moe.modular_kernel_tools.common import (
+        WeightTensors,
+        reference_mxfp4_mxfp8_moe,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx1151 import (
+        Gfx1151DecodeMxfp4Experts,
+    )
+
     torch.manual_seed(0)
-    weight = (0.02 * torch.randn(512, 3072, device="cuda")).bfloat16().float()
-    assert router.pack_router(weight + 2**-20) is None
-    packed = router.pack_router(weight)
-    assert packed is not None
-    x = torch.randn(router.MAX_ROWS, 3072, device="cuda").bfloat16()
-    for rows in range(1, router.MAX_ROWS + 1):
-        logits = router.router_logits(x[:rows], packed)
-        for row in range(rows):
-            expected = torch.nn.functional.linear(x[row : row + 1].float(), weight)
-            assert torch.equal(logits[row : row + 1], expected)
+    device = "cuda"
+    e, h, i, topk, clamp = 512, 768, 4096, 10, 16.0
+    moe = replace(
+        _clamped_moe_config(hidden=h, intermediate=i),
+        num_experts=e,
+        num_local_experts=e,
+        num_logical_experts=e,
+        experts_per_token=topk,
+    )
+    method = MistralMxfp4Mxfp8MoEMethod(moe)
+    backend, experts = method.mxfp4_backend, method.experts_cls
+    assert experts is Gfx1151DecodeMxfp4Experts
+    w1 = torch.randint(0, 256, (e, i, h // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(0, 256, (e, h, i // 2), dtype=torch.uint8, device=device)
+    s1 = torch.randint(119, 124, (e, i, h // 32), dtype=torch.uint8, device=device)
+    s2 = torch.randint(119, 124, (e, h, i // 32), dtype=torch.uint8, device=device)
+    kernel = make_mxfp4_moe_kernel(
+        make_mxfp4_moe_quant_config(backend, s1, s2), moe, experts, backend
+    )
+    layer = SimpleNamespace(w2_weight=w2, w2_weight_scale=s2)
+    kernel.fused_experts.process_weights_after_loading(layer)
+
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16)
+    # Repeated experts exercise grouped routes; -1 marks a padded route.
+    ids = torch.randint(0, 64, (tokens, topk), device=device, dtype=torch.int32)
+    ids[0, -1] = -1
+    weights = torch.rand(tokens, topk, device=device).masked_fill(ids < 0, 0.0)
+    actual = kernel.apply(
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        activation=moe.activation,
+        global_num_experts=e,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    if tokens > 48:
+        expected = reference_mxfp4_mxfp8_moe(
+            x, WeightTensors(w1, w2, s1, s2), ids, weights, clamp
+        )
+    else:
+        expected = torch.zeros(tokens, h, device=device, dtype=torch.float32)
+        for t in range(tokens):
+            for k in range(topk):
+                expert = int(ids[t, k])
+                if expert < 0:
+                    continue
+                up = dequantize_mxfp4_e8m0(w1[expert], s1[expert], torch.bfloat16)
+                down = dequantize_mxfp4_e8m0(w2[expert], s2[expert], torch.bfloat16)
+                act = clamped_relu2((up.float() @ x[t].float()).to(x.dtype), clamp)
+                expected[t] += weights[t, k] * (down.float() @ act.float())
+        expected = expected.to(x.dtype)
+    torch.testing.assert_close(
+        actual, expected, rtol=0.02, atol=0.01 * expected.abs().max().item()
+    )
+
+
+def _gfx1201_experts_case(tokens):
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx1201 import (
+        Gfx1201Mxfp4Experts,
+    )
+
+    torch.manual_seed(0)
+    device = "cuda"
+    e, h, i, topk = 512, 768, 2048, 10
+    moe = _clamped_moe_config(hidden=h, intermediate=i)
+    moe = replace(
+        moe,
+        num_experts=e,
+        num_local_experts=e,
+        num_logical_experts=e,
+        experts_per_token=topk,
+        moe_parallel_config=replace(moe.moe_parallel_config, tp_size=2),
+    )
+    method = MistralMxfp4Mxfp8MoEMethod(moe)
+    backend, experts = method.mxfp4_backend, method.experts_cls
+    assert experts is Gfx1201Mxfp4Experts
+    w1 = torch.randint(0, 256, (e, i, h // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(0, 256, (e, h, i // 2), dtype=torch.uint8, device=device)
+    s1 = torch.randint(119, 124, (e, i, h // 32), dtype=torch.uint8, device=device)
+    s2 = torch.randint(119, 124, (e, h, i // 32), dtype=torch.uint8, device=device)
+    # One edge scale per matrix exercises the FP32 decode of extreme scales.
+    s1[0, 0, 0] = 1
+    s2[0, 0, 0] = 254
+    layer = SimpleNamespace(num_experts=e, moe_config=moe)
+    w1_k, w2_k, s1_k, s2_k, _, _ = experts.prepare_mxfp4_weights(
+        layer, w1, w2.clone(), s1, s2.clone(), None, None, kMxfp8Dynamic
+    )
+    kernel = make_mxfp4_moe_kernel(
+        make_mxfp4_moe_quant_config(backend, s1_k, s2_k), moe, experts, backend
+    )
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16)
+    # Repeated experts exercise multi-route tiles; -1 marks a padded route.
+    ids = torch.randint(0, 64, (tokens, topk), device=device, dtype=torch.int32)
+    ids[0, -1] = -1
+    ids[0, 0] = 0
+    weights = torch.rand(tokens, topk, device=device).masked_fill(ids < 0, 0.0)
+
+    def run(rows):
+        return kernel.apply(
+            x[:rows],
+            w1_k,
+            w2_k,
+            weights[:rows],
+            ids[:rows],
+            activation=moe.activation,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+
+    return run, (x, w1, w2, s1, s2, ids, weights)
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 17, 48, 49, 200])
+def test_gfx1201_experts_match_reference(workspace_init, tokens):
+    """NemoChonk-Nano's TP2 shape on BF16 activations against a dequantized
+    torch reference."""
+    if not current_platform.is_device_capability((12, 0)):
+        pytest.skip("requires gfx1201")
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+
+    run, (x, w1, w2, s1, s2, ids, weights) = _gfx1201_experts_case(tokens)
+    actual = run(tokens)
+    expected = torch.zeros(tokens, x.shape[1], device=x.device, dtype=torch.float32)
+    for expert in ids.unique().tolist():
+        if expert < 0:
+            continue
+        rows, slots = (ids == expert).nonzero(as_tuple=True)
+        up = dequantize_mxfp4_e8m0(w1[expert], s1[expert], torch.bfloat16)
+        down = dequantize_mxfp4_e8m0(w2[expert], s2[expert], torch.bfloat16)
+        act = clamped_relu2((x[rows].float() @ up.float().T).to(x.dtype), 16.0)
+        out = (act.float() @ down.float().T) * weights[rows, slots, None]
+        expected.index_add_(0, rows, out)
+    expected = expected.to(x.dtype)
+    torch.testing.assert_close(
+        actual, expected, rtol=0.02, atol=0.01 * expected.abs().max().item()
+    )
+
+
+def test_gfx1201_experts_rows_do_not_depend_on_batch(workspace_init):
+    """A token gives the same bits in every decode batch and in every prefill
+    batch that contains it."""
+    if not current_platform.is_device_capability((12, 0)):
+        pytest.skip("requires gfx1201")
+    run, _ = _gfx1201_experts_case(200)
+    decode = run(48)
+    for rows in (1, 2, 16, 17):
+        assert torch.equal(run(rows), decode[:rows])
+    prefill = run(200)
+    for rows in (49, 64, 130):
+        assert torch.equal(run(rows), prefill[:rows])

@@ -114,20 +114,35 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
             and self.moe.moe_backend == "auto"
             and current_platform.is_device_capability((11, 5))
         ):
-            # NemoChonk-Nano on FlyDSL kernels with BF16 activations.
+            # NemoChonk-Nano decode on FlyDSL kernels; prefill stays on Triton.
             from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx1151 import (
-                Gfx1151Mxfp4Experts as gfx1151,
+                Gfx1151DecodeMxfp4Experts as decode,
             )
 
-            supported, _ = gfx1151.is_supported_config(
-                gfx1151,
+            supported, _ = decode.is_supported_config(
+                decode,
                 self.moe,
                 kMxfp4Static,
                 kMxfp8Dynamic,
                 self.moe.activation_format,
             )
             if supported:
-                experts = gfx1151
+                experts = decode
+        if (
+            experts is RocmTritonMxfp4Mxfp8Experts
+            and self.moe.moe_backend == "auto"
+            and current_platform.is_device_capability((12, 0))
+        ):
+            # NemoChonk-Nano at TP2 runs all batches on FlyDSL kernels.
+            from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx1201 import (
+                Gfx1201Mxfp4Experts as nano,
+            )
+
+            supported, _ = nano.is_supported_config(
+                nano, self.moe, kMxfp4Static, kMxfp8Dynamic, self.moe.activation_format
+            )
+            if supported:
+                experts = nano
         return backend, experts
 
     @property
