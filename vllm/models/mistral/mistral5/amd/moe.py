@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.mistral.mistral5.amd import moe_overlap_gfx950 as overlap_ops
+from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
     normalized_route_sum,
