@@ -32,6 +32,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.models.mistral.mistral5.amd import moe_overlap_gfx1201 as overlap_ops
 from vllm.models.mistral.mistral5.amd import tp2_comm_gfx1201 as tp2_comm
+from vllm.models.mistral.mistral5.amd import warmup_gfx1201
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 from vllm.platforms import current_platform
@@ -282,9 +283,17 @@ class MistralLatentMoE(nn.Module):
             and not self.experts.routed_experts.quant_method.is_monolithic
             and isinstance(self.experts.router, CustomRoutingRouter)
         )
+        # Routing that warmup_gfx1201 compiles before serving.
+        self.warm_route = None
         if self.tp2_router:
             self.experts.router.custom_routing_function = partial(
                 _tp2_route, gate=self.gate, route=custom_router
+            )
+            self.warm_route = partial(
+                warmup_gfx1201.warm_route,
+                custom_router,
+                num_experts,
+                config.num_experts_per_tok,
             )
         # With merged reductions, decode steps of the wide-residual layers run
         # the routed experts beside the mixer (see moe_overlap_gfx1201). BF16

@@ -753,3 +753,21 @@ def test_tp2_logits_processor_gathers_through_tp2_comm(monkeypatch):
     logits = torch.randn(3, 8)
     assert torch.equal(head._gather_logits(logits), torch.cat((logits, logits), 1))
     assert calls == [-1]
+
+
+def test_gfx1201_route_warmup_covers_offset_shards():
+    """The router warm-up runs aligned and one-element-offset scores, with no
+    padding mask and with aligned and offset masks."""
+    from vllm.models.mistral.mistral5.amd.warmup_gfx1201 import warm_route
+
+    seen = []
+
+    def route(hidden, scores, topk, renorm, *, is_padding):
+        assert scores.shape == (1, 512) and topk == 10 and renorm
+        mask = None if is_padding is None else is_padding.data_ptr() % 2
+        seen.append((scores.data_ptr() % 8, mask))
+
+    warm_route(route, 512, 10, torch.device("cpu"))
+    assert len(seen) == 6
+    assert {s for s, _ in seen} == {0, 4}
+    assert sum(m is None for _, m in seen) == 2
