@@ -734,3 +734,22 @@ def test_tp2_comm_falls_back_to_the_tp_communicator(monkeypatch):
         assert torch.equal(tp2_comm.all_gather(x, 0), x.repeat(2, 1))
     finally:
         tp2_comm.install.cache_clear()
+
+
+def test_tp2_logits_processor_gathers_through_tp2_comm(monkeypatch):
+    """The gfx1201 TP2 logits processor gathers the vocabulary shards along
+    the last dimension through the model's gather."""
+    from vllm.models.mistral.mistral5.amd import tp2_comm_gfx1201 as tp2_comm
+
+    calls = []
+
+    def all_gather(t, dim):
+        calls.append(dim)
+        return torch.cat((t, t), dim=dim)
+
+    monkeypatch.setattr(tp2_comm, "all_gather", all_gather)
+    head = tp2_comm.TP2LogitsProcessor.__new__(tp2_comm.TP2LogitsProcessor)
+    head.use_all_gather = True
+    logits = torch.randn(3, 8)
+    assert torch.equal(head._gather_logits(logits), torch.cat((logits, logits), 1))
+    assert calls == [-1]

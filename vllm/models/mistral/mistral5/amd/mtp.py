@@ -18,7 +18,6 @@ from vllm.config.quantization import QuantSpec
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     lm_head_padding_size,
     lm_head_quant_config,
@@ -40,7 +39,11 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral5.amd import draft_vocab_gfx1201, mtp_exact_rdna
+from vllm.models.mistral.mistral5.amd import (
+    draft_vocab_gfx1201,
+    mtp_exact_rdna,
+)
+from vllm.models.mistral.mistral5.amd import tp2_comm_gfx1201 as tp2_comm
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.model import (
     _map_mistral5_layer_subname,
@@ -476,7 +479,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             else lm_head_quant_config(cast(QuantSpec, quantization)),
             prefix=maybe_prefix(prefix, "lm_head"),
         )
-        self.logits_processor = LogitsProcessor(
+        self.logits_processor = tp2_comm.logits_processor_cls(vllm_config)(
             head_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )

@@ -15,7 +15,6 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import LinearBase
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -53,6 +52,7 @@ from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
     get_mistral5_layer_specs,
 )
+from vllm.models.mistral.mistral5.amd import tp2_comm_gfx1201 as tp2_comm
 from vllm.models.mistral.mistral5.amd.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral5.amd.indexer import (
     packed_hybrid_block_size,
@@ -596,7 +596,7 @@ class Mistral5ForCausalLM(
             )
             if config.tie_word_embeddings:
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-            self.logits_processor = LogitsProcessor(
+            self.logits_processor = tp2_comm.logits_processor_cls(vllm_config)(
                 config.vocab_size,
                 soft_cap=getattr(config, "softmax_tanh_gating", None),
             )
