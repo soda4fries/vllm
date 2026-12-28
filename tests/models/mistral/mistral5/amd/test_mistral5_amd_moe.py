@@ -369,21 +369,33 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
 
 
-@pytest.mark.parametrize("tokens", [1, 3, 5, 17, 48, 49])
-def test_gfx1151_decode_experts_match_reference(workspace_init, tokens):
-    """NemoChonk-Nano's TP1 shape: BF16-activation decode up to 48 tokens,
-    the MXFP8 Triton experts above."""
-    if not current_platform.is_device_capability((11, 5)):
-        pytest.skip("requires gfx1151")
-    from tests.kernels.moe.modular_kernel_tools.common import (
-        WeightTensors,
-        reference_mxfp4_mxfp8_moe,
-    )
+def _bf16_experts_reference(x, w1, s1, w2, s2, ids, weights, clamp):
+    """Dequantized BF16 experts with FP32 accumulation, one expert at a time."""
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         dequantize_mxfp4_e8m0,
     )
+
+    out = torch.zeros(x.shape, device=x.device, dtype=torch.float32)
+    for expert in ids.unique().tolist():
+        if expert < 0:
+            continue
+        rows, slots = (ids == expert).nonzero(as_tuple=True)
+        up = dequantize_mxfp4_e8m0(w1[expert], s1[expert], torch.bfloat16)
+        down = dequantize_mxfp4_e8m0(w2[expert], s2[expert], torch.bfloat16)
+        act = clamped_relu2((x[rows].float() @ up.float().T).to(x.dtype), clamp)
+        update = (act.float() @ down.float().T) * weights[rows, slots, None]
+        out.index_add_(0, rows, update)
+    return out.to(x.dtype)
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 5, 17, 48, 49, 300])
+def test_gfx1151_experts_match_reference(workspace_init, tokens):
+    """NemoChonk-Nano's TP1 shape on BF16 activations: the decode kernels up
+    to 48 tokens, the prefill GEMMs above."""
+    if not current_platform.is_device_capability((11, 5)):
+        pytest.skip("requires gfx1151")
     from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx1151 import (
-        Gfx1151DecodeMxfp4Experts,
+        Gfx1151Mxfp4Experts,
     )
 
     torch.manual_seed(0)
@@ -398,11 +410,14 @@ def test_gfx1151_decode_experts_match_reference(workspace_init, tokens):
     )
     method = MistralMxfp4Mxfp8MoEMethod(moe)
     backend, experts = method.mxfp4_backend, method.experts_cls
-    assert experts is Gfx1151DecodeMxfp4Experts
+    assert experts is Gfx1151Mxfp4Experts
     w1 = torch.randint(0, 256, (e, i, h // 2), dtype=torch.uint8, device=device)
     w2 = torch.randint(0, 256, (e, h, i // 2), dtype=torch.uint8, device=device)
     s1 = torch.randint(119, 124, (e, i, h // 32), dtype=torch.uint8, device=device)
     s2 = torch.randint(119, 124, (e, h, i // 32), dtype=torch.uint8, device=device)
+    # Subnormal E8M0 exponents take the FP32-scaled decode.
+    s1[:, 0, 0] = 1
+    s2[:, 0, 0] = 0
     kernel = make_mxfp4_moe_kernel(
         make_mxfp4_moe_quant_config(backend, s1, s2), moe, experts, backend
     )
@@ -425,22 +440,7 @@ def test_gfx1151_decode_experts_match_reference(workspace_init, tokens):
         expert_map=None,
         apply_router_weight_on_input=False,
     )
-    if tokens > 48:
-        expected = reference_mxfp4_mxfp8_moe(
-            x, WeightTensors(w1, w2, s1, s2), ids, weights, clamp
-        )
-    else:
-        expected = torch.zeros(tokens, h, device=device, dtype=torch.float32)
-        for t in range(tokens):
-            for k in range(topk):
-                expert = int(ids[t, k])
-                if expert < 0:
-                    continue
-                up = dequantize_mxfp4_e8m0(w1[expert], s1[expert], torch.bfloat16)
-                down = dequantize_mxfp4_e8m0(w2[expert], s2[expert], torch.bfloat16)
-                act = clamped_relu2((up.float() @ x[t].float()).to(x.dtype), clamp)
-                expected[t] += weights[t, k] * (down.float() @ act.float())
-        expected = expected.to(x.dtype)
+    expected = _bf16_experts_reference(x, w1, s1, w2, s2, ids, weights, clamp)
     torch.testing.assert_close(
         actual, expected, rtol=0.02, atol=0.01 * expected.abs().max().item()
     )

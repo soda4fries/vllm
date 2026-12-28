@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Decode for NemoChonk-Nano's packed MXFP4 experts on gfx1151.
+"""NemoChonk-Nano's packed MXFP4 experts on gfx1151, on BF16 activations.
 
-Batches of up to `MAX_DECODE_TOKENS` tokens run FlyDSL kernels on BF16
-activations: W1 with the clamped ReLU², then W2 from a K-major copy that skips
-zero activations. Larger batches run the parent's MXFP8 Triton experts on the
-unchanged weights.
+Batches of up to `MAX_DECODE_TOKENS` tokens run W1 with the clamped ReLU², then
+W2 from a K-major copy that skips zero activations. Larger batches run the
+FlyDSL prefill GEMMs on the row-major weights. Batches whose buffers pass the
+32-bit buffer offset limit run the parent's MXFP8 Triton experts.
 """
 
 import torch
@@ -21,6 +21,7 @@ from vllm.models.mistral.mistral5.amd.flydsl_moe_gfx1151 import (
     flydsl_compact_sort,
     flydsl_sum_top10,
 )
+from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx1151 import grouped_prefill
 from vllm.models.mistral.mistral5.amd.mxfp4_w1_gfx1151 import (
     TOPK,
     w1_gemv,
@@ -42,6 +43,8 @@ NUM_EXPERTS = 512
 MAX_DECODE_TOKENS = 48
 # Up to this many tokens, W1 runs one GEMV per route (grouped by expert).
 MAX_GEMV_TOKENS = 4
+# The FlyDSL prefill kernels address their buffers with 32-bit byte offsets.
+MAX_PREFILL_TOKENS = ((1 << 31) - 1) // (TOPK * INTERMEDIATE * 2)
 
 
 @triton.jit
@@ -70,7 +73,7 @@ def group_routes(topk_ids: torch.Tensor) -> torch.Tensor:
     return groups
 
 
-class Gfx1151DecodeMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
+class Gfx1151Mxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
     """NemoChonk-Nano at TP1: 512 experts, hidden 768, intermediate 4096, top-10."""
 
     @staticmethod
@@ -133,7 +136,7 @@ class Gfx1151DecodeMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
         apply_router_weight_on_input,
     ):
         tokens = hidden_states.shape[0]
-        if tokens > MAX_DECODE_TOKENS:
+        if tokens > MAX_PREFILL_TOKENS:
             return super().apply(
                 output,
                 hidden_states,
@@ -162,6 +165,21 @@ class Gfx1151DecodeMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
         topk_ids = topk_ids.contiguous()
         act = workspace13.view(routes, INTERMEDIATE)
         down = workspace2.view(torch.float32).view(routes, HIDDEN)
+        if tokens > MAX_DECODE_TOKENS:
+            grouped_prefill(
+                x,
+                w1,
+                self.w1_scale,
+                w2,
+                self.w2_scale,
+                topk_ids,
+                topk_weights.contiguous(),
+                clamp,
+                act,
+                down,
+                output,
+            )
+            return
         if tokens > MAX_GEMV_TOKENS:
             max_mt = 1 if tokens <= 16 else 3
             tiles = flydsl_compact_sort(topk_ids, 16 * max_mt)

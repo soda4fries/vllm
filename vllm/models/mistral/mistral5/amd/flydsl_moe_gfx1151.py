@@ -408,7 +408,7 @@ def flydsl_compact_sort(
 
 
 @functools.cache
-def _build_sum_top10(H: int):
+def _build_sum_top10(H: int, AUX: int):
     """Sum ten FP32 rows per token into BF16 in torch.sum's order."""
     assert H % 4 == 0 and H <= 4096
     COLS4 = H // 4
@@ -423,10 +423,10 @@ def _build_sum_top10(H: int):
 
         acc = [fx.Float32(0.0) for _ in range(4)]
         for i in range_constexpr(4):
-            v0 = _raw_load_v4i32(dp, base_b + i * row_b, 0, 0)
-            v4 = _raw_load_v4i32(dp, base_b + (i + 4) * row_b, 0, 0)
+            v0 = _raw_load_v4i32(dp, base_b + i * row_b, 0, AUX)
+            v4 = _raw_load_v4i32(dp, base_b + (i + 4) * row_b, 0, AUX)
             if const_expr(i < 2):
-                v8 = _raw_load_v4i32(dp, base_b + (i + 8) * row_b, 0, 0)
+                v8 = _raw_load_v4i32(dp, base_b + (i + 8) * row_b, 0, AUX)
                 for k in range_constexpr(4):
                     p = (v0[k].bitcast(fx.Float32) + v4[k].bitcast(fx.Float32)) + v8[
                         k
@@ -450,9 +450,14 @@ def _build_sum_top10(H: int):
     return functools.partial(_run_compiled, go)
 
 
-def flydsl_sum_top10(down: torch.Tensor, tokens: int, output: torch.Tensor) -> None:
-    """Write `down.view(tokens, 10, H).sum(1)` to the BF16 `output`."""
-    fn = _build_sum_top10(down.shape[-1])
+def flydsl_sum_top10(
+    down: torch.Tensor, tokens: int, output: torch.Tensor, aux: int = 0
+) -> None:
+    """Write `down.view(tokens, 10, H).sum(1)` to the BF16 `output`.
+
+    `aux` is the cache policy of the loads of `down`.
+    """
+    fn = _build_sum_top10(down.shape[-1], aux)
     fn(
         down.view(-1).view(torch.int32),
         output.view(-1).view(torch.int32),
