@@ -11,6 +11,7 @@ from transformers import PreTrainedConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
@@ -178,6 +179,20 @@ class MistralLatentMoE(nn.Module):
                 raise ValueError(f"{bias_space=} requires sigmoid routing")
             score_bias, custom_router = self.router_biases, None
 
+        # On gfx1201 at TP2, one all-reduce carries the routed latent and the
+        # shared output instead of one each.
+        parallel = vllm_config.parallel_config
+        self.merge_reductions = (
+            current_platform.is_rocm()
+            and reduce_results
+            and parallel.tensor_parallel_size == 2
+            and parallel.data_parallel_size == 1
+            and not parallel.enable_expert_parallel
+        )
+        if self.merge_reductions:
+            from vllm.platforms.rocm import on_gfx1201
+
+            self.merge_reductions = on_gfx1201()
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
             top_k=config.num_experts_per_tok,
@@ -196,7 +211,10 @@ class MistralLatentMoE(nn.Module):
             routed_scale_mode=RoutedScaleMode.ROUTER,
             router_logits_dtype=torch.float32,
             # The latent norm is nonlinear; it must see the sum of all TP shards.
-            reduce_results=True,
+            reduce_results=not self.merge_reductions,
+        )
+        self.merge_reductions = (
+            self.merge_reductions and self.experts.moe_config.skip_final_all_reduce
         )
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
@@ -204,7 +222,7 @@ class MistralLatentMoE(nn.Module):
             clamp_scale=clamp_scale,
             quant_config=quant_config,
             prefix=f"{prefix}.shared_experts",
-            reduce_results=reduce_results,
+            reduce_results=reduce_results and not self.merge_reductions,
         )
 
     def forward(
@@ -216,5 +234,12 @@ class MistralLatentMoE(nn.Module):
         router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed = self.experts(routed_input, router_logits)
+        shared = self.shared_experts(ffn_input)
+        if self.merge_reductions:
+            merged = tensor_model_parallel_all_reduce(
+                torch.cat((routed.flatten(), shared.flatten()))
+            )
+            routed = merged[: routed.numel()].view_as(routed)
+            shared = merged[routed.numel() :].view_as(shared)
         routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
-        return routed, self.shared_experts(ffn_input)
+        return routed, shared
