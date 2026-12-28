@@ -1020,3 +1020,58 @@ def test_custom_quick_allreduce_variable_input(tp_size, pipeline_parallel_size):
 
 if __name__ == "__main__":
     test_custom_quick_allreduce_variable_input(tp_size=4, pipeline_parallel_size=1)
+
+
+def _rdna_tp2_replay(rank: int, rendezvous: str):
+    from vllm.distributed.device_communicators.rdna_tp2_all_reduce import (
+        RdnaTP2AllReduce,
+    )
+
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        ar = RdnaTP2AllReduce(dist.group.WORLD, torch.device("cuda", rank))
+        assert not ar.disabled
+        try:
+            x = torch.empty(262144, device="cuda", dtype=torch.bfloat16)
+            assert not ar.should_quick_allreduce(x[1:9])
+            assert ar.all_gather(x[:4].view(2, 2), -1) is None
+            sizes = (8, 3072, 9216, 49152, 153600, 262144)
+            gather_in = torch.empty(1000, 80, device="cuda", dtype=torch.int32)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                sums = [ar.quick_all_reduce(x[:n]) for n in sizes]
+                pair = ar.reduce_pair(x[3072:3840], x[:3072])
+                rows = ar.all_gather(gather_in, 0)
+                cols = ar.all_gather(gather_in, -1)
+            for step in range(8):
+                x.copy_(torch.arange(x.numel(), device="cuda") % 120 + step + rank)
+                gather_in.random_(-1000, 1000)
+                graph.replay()
+                # The peer holds x - 1 on rank 1 and x + 1 on rank 0.
+                for n, result in zip(sizes, sums):
+                    expected = (x[:n].float() * 2 + 1 - 2 * rank).bfloat16()
+                    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+                joined = torch.cat((sums[-1][3072:3840], sums[-1][:3072]))
+                torch.testing.assert_close(pair, joined, atol=0, rtol=0)
+                both = [torch.empty(1000, 80, dtype=torch.int32) for _ in range(2)]
+                dist.all_gather(both, gather_in.cpu())
+                torch.testing.assert_close(rows.cpu(), torch.cat(both, 0))
+                torch.testing.assert_close(cols.cpu(), torch.cat(both, -1))
+            dist.barrier()
+        finally:
+            ar.close()
+            dist.destroy_process_group()
+
+
+def test_rdna_tp2_all_reduce_graph_replay(tmp_path):
+    """Graph-captured all-reduce, pair reduce and all-gather on two gfx1201
+    GPUs read each replay's inputs and match the reference collectives."""
+    if not current_platform.is_rocm() or torch.accelerator.device_count() != 2:
+        pytest.skip("Needs two ROCm GPUs")
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("Needs gfx1201")
+    rendezvous = (tmp_path / "gloo").as_uri()
+    torch.multiprocessing.spawn(_rdna_tp2_replay, (rendezvous,), nprocs=2)

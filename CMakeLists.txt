@@ -430,7 +430,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/quickreduce/torch_bindings.cpp"
       "csrc/rocm/quickreduce/custom_quickreduce.cu"
       "csrc/rocm/tp2_allreduce/torch_bindings.cpp"
-      "csrc/rocm/tp2_allreduce/tp2_allreduce.cu")
+      "csrc/rocm/tp2_allreduce/tp2_allreduce.cu"
+      "csrc/rocm/rdna_tp2_allreduce/torch_bindings.cpp"
+      "csrc/rocm/rdna_tp2_allreduce/rdna_tp2_allreduce.cu")
   endif()
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
