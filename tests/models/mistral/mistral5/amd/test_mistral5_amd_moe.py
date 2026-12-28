@@ -547,8 +547,6 @@ def test_gfx1151_packed_scales_match_e8m0(workspace_init, tokens, escapes):
     assert torch.equal(packed, run())
 
 
-
-
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
 @torch.inference_mode()
 def test_gfx1151_router_matches_single_row_fp32_gemm():
@@ -568,8 +566,6 @@ def test_gfx1151_router_matches_single_row_fp32_gemm():
         for row in range(rows):
             expected = torch.nn.functional.linear(x[row : row + 1].float(), weight)
             assert torch.equal(logits[row : row + 1], expected)
-
-
 
 
 def _gfx1201_experts_case(tokens):
