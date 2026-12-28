@@ -550,3 +550,11 @@ def test_bf16_decode_matches_triton(tokens: int, heads: int):
             topk_length=counts,
         )
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8)), length
+
+
+def test_sparse_mqa_compiles_once_for_all_row_counts():
+    """The row count is a runtime argument, not a specialization key."""
+    from vllm.models.mistral.mistral5.amd.sparse_mqa_triton import _sparse_mqa
+
+    names = [p.name for p in _sparse_mqa.params if p.do_not_specialize]
+    assert names == ["num_rows"]

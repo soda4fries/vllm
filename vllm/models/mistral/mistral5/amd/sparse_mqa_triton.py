@@ -43,7 +43,8 @@ def _read_half(cache, scale_ptr, row, cols, valid, V: tl.constexpr, FP8: tl.cons
     return result
 
 
-@triton.jit
+# Row counts change every step; one compiled kernel serves them all.
+@triton.jit(do_not_specialize=["num_rows"])
 def _sparse_mqa(
     q,
     cache,
