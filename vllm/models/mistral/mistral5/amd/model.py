@@ -349,13 +349,16 @@ class Mistral5DecoderLayer(nn.Module):
     def forward_fused(
         self,
         positions: torch.Tensor,
-        residual_streams: torch.Tensor,
+        residual_streams: torch.Tensor | tuple[torch.Tensor, ...],
         pending: tuple[WideResidualConnection, torch.Tensor, torch.Tensor | None]
         | None,
     ) -> tuple[
-        torch.Tensor, tuple[WideResidualConnection, torch.Tensor, torch.Tensor | None]
+        torch.Tensor | tuple[torch.Tensor, ...],
+        tuple[WideResidualConnection, torch.Tensor, torch.Tensor | None],
     ]:
         """`forward` with each write fused into the read after it.
+
+        After an FFN read the streams are the tuple of an unwritten write.
 
         `pending` is the previous layer's unwritten (writer, update, extra);
         the returned one is this layer's, written by the next reader.
@@ -490,6 +493,7 @@ class Mistral5Model(nn.Module):
         )
         if self.fused_wide_residual:
             from vllm.models.mistral.mistral5.amd import (  # noqa: F401
+                wide_residual_defer_gfx950,
                 wide_residual_flydsl_gfx950,
             )
 
@@ -529,16 +533,15 @@ class Mistral5Model(nn.Module):
     def _forward_fused(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
+        streams: torch.Tensor | tuple[torch.Tensor, ...] = hidden_states
         pending = None
         for idx in range(self.start_layer, self.end_layer):
             layer = cast(Mistral5DecoderLayer, self.layers[idx])
-            hidden_states, pending = layer.forward_fused(
-                positions, hidden_states, pending
-            )
+            streams, pending = layer.forward_fused(positions, streams, pending)
         assert pending is not None
         writer, update, extra = pending
         _, out, _, _ = writer.write_read_norm(
-            hidden_states,
+            streams,
             update,
             extra,
             self.wide_residual_readout,

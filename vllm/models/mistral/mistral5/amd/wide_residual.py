@@ -56,7 +56,7 @@ class WideResidualConnection(WideResidualReadout):
 
     def write_read_norm(
         self,
-        streams: torch.Tensor,
+        streams: torch.Tensor | tuple[torch.Tensor, ...],
         update: torch.Tensor,
         extra: torch.Tensor | None,
         reader: WideResidualReadout,
@@ -80,22 +80,38 @@ class WideResidualConnection(WideResidualReadout):
         `shortcut` reader, the BF16 first read and the normed shortcut read.
         """
         quant = consumer is not None and get_input_quant_key(consumer) == kMxfp8Dynamic
-        outputs = torch.ops.vllm.mistral5_wide_write_read_norm(
-            streams,
-            update,
-            extra,
+        args = (
             self.write_logit,
             self.retention_logit,
             reader.read_logit,
             norm.weight,
             self.max_forget,
             norm.variance_epsilon,
+        )
+        if ffn:
+            # Leave this write to the next read, which repeats it in FP32
+            # instead of storing and loading FP32 streams.
+            assert isinstance(streams, torch.Tensor) and extra is None
+            out = torch.ops.vllm.mistral5_wide_peek_norm(streams, update, *args, quant)
+            pending = (streams, update, self.write_logit, self.retention_logit)
+            if quant:
+                activation = QuantizedActivation(
+                    out[0], out[1], torch.bfloat16, out[0].shape, kMxfp8Dynamic
+                )
+                return pending, activation, None, None
+            return pending, out[0], None, None
+        shortcut_args = (
             None if shortcut is None else shortcut.read_logit,
             None if shortcut_norm is None else shortcut_norm.weight,
-            quant,
-            ffn,
-            final,
         )
+        if isinstance(streams, tuple):
+            outputs = torch.ops.vllm.mistral5_wide_prior_write_read_norm(
+                *streams, update, extra, *args, *shortcut_args, quant, final
+            )
+        else:
+            outputs = torch.ops.vllm.mistral5_wide_write_read_norm(
+                streams, update, extra, *args, *shortcut_args, quant, False, final
+            )
         activation = outputs[1]
         if quant:
             q, scale = outputs[-2:]

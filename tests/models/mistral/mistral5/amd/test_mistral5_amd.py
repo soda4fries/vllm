@@ -544,3 +544,40 @@ def test_dense_prefetch_mxfp8_matches_incumbent(rows, shape):
         ref_q, ref_s = run(x, w, xs, ws)
         assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
         assert torch.equal(s, ref_s)
+
+
+@pytest.mark.skipif(not _on_gfx950(), reason="requires gfx950")
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize("quant", [False, True])
+def test_deferred_wide_write_matches_fp32_streams(extra, quant):
+    """The FFN read that stores no streams, then the read that repeats its
+    write, give the bits of the FP32-stream FFN write and the read after it."""
+    from vllm.models.mistral.mistral5.amd import (  # noqa: F401
+        wide_residual_defer_gfx950,
+        wide_residual_flydsl_gfx950,
+    )
+
+    torch.manual_seed(0)
+    rows, hidden, max_forget, eps = 37, 3072, 0.25, 1e-5
+    streams = torch.randn(rows, 3 * hidden, device="cuda").bfloat16()
+    u0, u1 = torch.randn(2, rows, hidden, device="cuda").bfloat16()
+    shared = torch.randn_like(u1) if extra else None
+    w0, r0, g0, w1, r1, g1 = torch.randn(6, 3, device="cuda")
+    n0, n1 = (1 + 0.1 * torch.randn(2, hidden, device="cuda")).bfloat16()
+    op = torch.ops.vllm.mistral5_wide_write_read_norm
+    first = op(streams, u0, None, w0, r0, g0, n0, max_forget, eps, None, None,
+               quant, True, False)  # fmt: skip
+    second = op(first[0], u1, shared, w1, r1, g1, n1, max_forget, eps, None, None,
+                quant, False, False)  # fmt: skip
+    peek = torch.ops.vllm.mistral5_wide_peek_norm(
+        streams, u0, w0, r0, g0, n0, max_forget, eps, quant
+    )
+    read = torch.ops.vllm.mistral5_wide_prior_write_read_norm(
+        streams, u0, w0, r0, u1, shared, w1, r1, g1, n1, max_forget, eps,
+        None, None, quant, False,
+    )  # fmt: skip
+    for actual, expected in zip(peek, first[1:]):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert len(read) == len(second)
+    for actual, expected in zip(read, second):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
