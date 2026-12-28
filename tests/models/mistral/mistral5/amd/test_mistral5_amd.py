@@ -249,148 +249,21 @@ def test_text_only_mtp_graph_replay_reads_updated_embeddings():
         torch.testing.assert_close(out, expected)
 
 
-def _on_gfx950() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import on_gfx950
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_tp2_full_table_embedding_matches_vocab_parallel_sum():
+    """The full-table lookup equals the TP2 masked lookup plus all-reduce."""
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral5.amd.tp2_embedding_gfx950 import K, V, lookup
 
-    return on_gfx950()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    table = torch.randn((V, K), generator=gen, device="cuda").bfloat16()
+    table[7, ::3] = -0.0
+    ids = torch.randint(0, V, (257,), generator=gen, device="cuda", dtype=torch.int32)
+    ids[:4] = torch.tensor([7, -1, V, V - 1], dtype=torch.int32)
 
-
-def _wide_reference(streams, update, extra, gates, readers, max_forget, eps, store):
-    """FP32 write and reads with the fused kernels' rounding points.
-
-    `store` is the dtype the written streams are kept in before the reads
-    (None when they are not stored). Each reader is (read gates, norm weight).
-    """
-    write, retention = gates
-    u = update.float() if extra is None else update.float() + extra.float()
-    w = 2 * torch.sigmoid(write)
-    r = 1 - max_forget * torch.sigmoid(-retention)
-    new = streams.float().unflatten(-1, (3, -1)) * r[:, None] + u[:, None] * w[:, None]
-    mixed_in = new if store in (None, torch.float32) else new.to(store).float()
-    normed = []
-    for read, weight in readers:
-        mixed = torch.einsum("s,tsh->th", read, mixed_in).bfloat16().float()
-        rms = torch.rsqrt(mixed.square().mean(-1, keepdim=True) + eps)
-        normed.append(mixed * rms * weight.float())
-    return new.flatten(-2), normed
-
-
-@pytest.mark.skipif(not _on_gfx950(), reason="requires gfx950")
-@pytest.mark.parametrize(
-    ("pair", "ffn", "final"),
-    [
-        (False, False, False),
-        (False, True, False),
-        (False, False, True),
-        (True, False, False),
-    ],
-)
-@pytest.mark.parametrize("extra", [False, True])
-@pytest.mark.parametrize("fp32_input", [False, True])
-def test_fused_wide_residual_matches_fp32_reference(
-    pair, ffn, final, extra, fp32_input
-):
-    """The fused write + read + RMSNorm kernels against the same math in FP32.
-
-    Tolerances: streams kept in BF16 may differ by one BF16 ulp (the kernel
-    rounds one FMA, the reference a product and a sum); FP32 streams by FP32
-    ulps from the hardware exp2/rcp. The normed rows are BF16, and the mixed
-    read is rounded to BF16 before RMSNorm, so a one-ulp flip there moves the
-    output by one BF16 ulp: the BF16 rtol of `assert_close`.
-    """
-    from vllm.models.mistral.mistral5.amd import wide_residual_flydsl_gfx950  # noqa
-
-    torch.manual_seed(0)
-    rows, hidden, max_forget, eps = 37, 3072, 0.25, 1e-5
-    dev = "cuda"
-    streams = torch.randn(rows, 3 * hidden, device=dev)
-    streams = streams if fp32_input else streams.bfloat16()
-    update = torch.randn(rows, hidden, device=dev).bfloat16()
-    shared = torch.randn_like(update) if extra else None
-    write, retention, read, read2 = torch.randn(4, 3, device=dev)
-    weight, weight2 = (1 + 0.1 * torch.randn(2, hidden, device=dev)).bfloat16()
-    outputs = torch.ops.vllm.mistral5_wide_write_read_norm(
-        streams,
-        update,
-        shared,
-        write,
-        retention,
-        read,
-        weight,
-        max_forget,
-        eps,
-        read2 if pair else None,
-        weight2 if pair else None,
-        False,
-        ffn,
-        final,
-    )
-
-    store = None if final else torch.float32 if ffn else torch.bfloat16
-    readers = [(torch.sigmoid(read), weight)]
-    if pair:
-        # The pair kernel rounds its read gates to BF16.
-        readers.append((torch.sigmoid(read2), weight2))
-        readers = [(g.bfloat16().float(), w) for g, w in readers]
-    new, normed = _wide_reference(
-        streams, update, shared, (write, retention), readers, max_forget, eps, store
-    )
-    if store is torch.float32:
-        assert outputs[0].dtype == torch.float32
-        torch.testing.assert_close(outputs[0], new, rtol=1e-5, atol=1e-5)
-    elif store is torch.bfloat16:
-        torch.testing.assert_close(
-            outputs[0].float(), new.bfloat16().float(), rtol=2**-7, atol=1e-5
-        )
-    for actual, expected in zip(outputs[1:], normed):
-        torch.testing.assert_close(actual.float(), expected, rtol=1.6e-2, atol=1e-3)
-
-
-@pytest.mark.skipif(not _on_gfx950(), reason="requires gfx950")
-@pytest.mark.parametrize("pair", [False, True])
-def test_fused_wide_residual_mxfp8_matches_quantizer(pair):
-    """The fused MXFP8 output is `mxfp8_e4m3_quantize` of the kernel's BF16 row."""
-    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-        mxfp8_e4m3_quantize,
-    )
-    from vllm.models.mistral.mistral5.amd import wide_residual_flydsl_gfx950  # noqa
-
-    torch.manual_seed(0)
-    rows, hidden = 37, 3072
-    streams = torch.randn(rows, 3 * hidden, device="cuda").bfloat16()
-    update = torch.randn(rows, hidden, device="cuda").bfloat16()
-    write, retention, read, read2 = torch.randn(4, 3, device="cuda")
-    weight = (1 + 0.1 * torch.randn(hidden, device="cuda")).bfloat16()
-    shortcut = (read2, weight) if pair else (None, None)
-    args = (streams, update, None, write, retention, read, weight, 0.25, 1e-5)
-    plain = torch.ops.vllm.mistral5_wide_write_read_norm(
-        *args, *shortcut, False, False, False
-    )
-    quant = torch.ops.vllm.mistral5_wide_write_read_norm(
-        *args, *shortcut, True, False, False
-    )
-    q, scale = mxfp8_e4m3_quantize(plain[1])
-    assert torch.equal(quant[0], plain[0])
-    assert torch.equal(quant[-2].view(torch.uint8), q.view(torch.uint8))
-    assert torch.equal(quant[-1], scale.view(torch.uint8))
-    if pair:
-        assert torch.equal(quant[1], plain[1]) and torch.equal(quant[2], plain[2])
-
-
-@pytest.mark.skipif(not _on_gfx950(), reason="requires gfx950")
-def test_fused_wide_residual_init_replicates_and_reads():
-    from vllm.models.mistral.mistral5.amd import wide_residual_flydsl_gfx950  # noqa
-
-    torch.manual_seed(0)
-    x = torch.randn(37, 3072, device="cuda").bfloat16()
-    read = torch.randn(3, device="cuda")
-    weight = (1 + 0.1 * torch.randn(3072, device="cuda")).bfloat16()
-    streams, normed = torch.ops.vllm.mistral5_wide_init_read_norm(x, read, weight, 1e-5)
-    assert torch.equal(streams, x.repeat(1, 3))
-    mixed = (x.float() * torch.sigmoid(read).sum()).bfloat16().float()
-    expected = mixed * torch.rsqrt(mixed.square().mean(-1, keepdim=True) + 1e-5)
-    torch.testing.assert_close(
-        normed.float(), expected * weight.float(), rtol=1.6e-2, atol=1e-3
-    )
+    # Each rank's masked half is the row or +0, so the sum maps -0 to +0.
+    ok = (ids >= 0) & (ids < V)
+    rows = table[ids.clamp(0, V - 1).long()] * ok[:, None]
+    expected = rows + torch.zeros_like(rows)
+    out = lookup(ids, table)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))

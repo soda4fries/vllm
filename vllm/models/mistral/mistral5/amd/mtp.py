@@ -33,6 +33,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
+from vllm.models.mistral.mistral5.amd import tp2_embedding_gfx950
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.model import (
     _map_mistral5_layer_subname,
@@ -280,7 +281,8 @@ class Mistral5MTPModel(nn.Module):
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        # load_eagle_model shares the target's embedding and its full table.
+        return tp2_embedding_gfx950.embed(self.embed_tokens, input_ids)
 
     def forward(
         self,

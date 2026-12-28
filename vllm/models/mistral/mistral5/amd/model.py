@@ -54,6 +54,7 @@ from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
     get_mistral5_layer_specs,
 )
+from vllm.models.mistral.mistral5.amd import tp2_embedding_gfx950
 from vllm.models.mistral.mistral5.amd.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral5.amd.indexer import (
     packed_hybrid_block_size,
@@ -487,7 +488,7 @@ class Mistral5Model(nn.Module):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        return tp2_embedding_gfx950.embed(self.embed_tokens, input_ids)
 
     def forward(
         self,
@@ -802,6 +803,10 @@ class Mistral5ForCausalLM(
             weights,
             lambda raw_name: map_mistral5_weight_name(raw_name, sublayer_blocks),
         )
+
+    def process_weights_after_loading(self) -> None:
+        if get_pp_group().is_first_rank:
+            tp2_embedding_gfx950.attach(self.model.embed_tokens)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
