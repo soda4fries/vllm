@@ -680,6 +680,7 @@ def _fp8_paged_mqa_logits_decode_kernel(
     N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
     NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
     CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
+    FP32_DOT: tl.constexpr,
 ):
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
@@ -729,7 +730,11 @@ def _fp8_paged_mqa_logits_decode_kernel(
 
         # fp8 upcasts exactly; bit-identical on gfx942, ~1e-5 rel on gfx950
         # (accum order), top-k unchanged.
-        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
+        if FP32_DOT:
+            # Four heads underfill a WMMA tile. Reduce directly in FP32.
+            s = tl.sum(kv[:, None, :].to(tl.float32) * q[None, :, :].to(tl.float32), 2)
+        else:
+            s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
         s = tl.maximum(s, 0.0)
         s = s * w[None, :]
         s = tl.sum(s, axis=1)  # [BLOCK_KV]
@@ -749,7 +754,8 @@ def rocm_fp8_paged_mqa_logits_triton(
     has no host sync, so it is safe to capture under a full CUDA graph."""
     batch_size, next_n, num_heads, head_size = q_fp8.shape
     block_size = kv_cache_fp8.shape[1]
-    BLOCK_KV = 64
+    fp32_dot = (_ON_GFX1151 or _ON_GFX1201) and num_heads == 4
+    BLOCK_KV = 16 if fp32_dot else 64
     assert block_size % BLOCK_KV == 0
 
     fp8_dtype = current_platform.fp8_dtype()
@@ -799,8 +805,9 @@ def rocm_fp8_paged_mqa_logits_triton(
         N_SPLITS=N_SPLITS,
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
+        FP32_DOT=fp32_dot,
         num_warps=4,
-        num_stages=2,
+        num_stages=1 if fp32_dot else 2,
     )
     return out_logits
 

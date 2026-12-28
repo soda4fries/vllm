@@ -191,7 +191,8 @@ def test_bf16_indexer_per_query_causal_lengths():
 
 
 @pytest.mark.parametrize("dispatch", [False, True])
-def test_fp8_indexer_paged_logits_consume_packed_cache(dispatch: bool):
+@pytest.mark.parametrize("heads", [4, 8])
+def test_fp8_indexer_paged_logits_consume_packed_cache(dispatch: bool, heads: int):
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
         rocm_fp8_paged_mqa_logits,
         rocm_fp8_paged_mqa_logits_triton,
@@ -199,9 +200,9 @@ def test_fp8_indexer_paged_logits_consume_packed_cache(dispatch: bool):
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     torch.manual_seed(29)
-    q = torch.randn((2, 8, 128), device="cuda", dtype=torch.bfloat16)
+    q = torch.randn((2, heads, 128), device="cuda", dtype=torch.bfloat16)
     k = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
-    weights = torch.randn((2, 8), device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn((2, heads), device="cuda", dtype=torch.bfloat16)
     q_fp8, w = _indexer_q_quant_scale(q, weights, 32, 0.125, 0.0)
     cache = torch.empty((2, 80, 132), device="cuda", dtype=torch.uint8)[:, :64]
     _write_indexer_k(k, cache, torch.arange(128, device="cuda"), 0.0)
