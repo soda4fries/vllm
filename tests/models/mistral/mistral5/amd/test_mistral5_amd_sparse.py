@@ -558,3 +558,30 @@ def test_sparse_mqa_compiles_once_for_all_row_counts():
 
     names = [p.name for p in _sparse_mqa.params if p.do_not_specialize]
     assert names == ["num_rows"]
+
+
+@pytest.mark.parametrize("num_blocks", [64, 77])
+def test_runtime_block_gather_matches_gfx950_gather(num_blocks):
+    """Both indexer cache gathers copy the same FP8 rows and scales."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    torch.manual_seed(0)
+    block_size, dim, lens = 64, 128, [70, 129, 5]
+    cache = torch.randint(
+        0, 120, (num_blocks, block_size, dim + 4), dtype=torch.uint8, device="cuda"
+    )
+    blocks_per_seq = -(-max(lens) // block_size)
+    table = torch.randperm(num_blocks, device="cuda")[: 3 * blocks_per_seq]
+    table = table.view(3, blocks_per_seq).int()
+    cu = torch.tensor([0, *lens], device="cuda").cumsum(0).int()
+    seq = torch.repeat_interleave(torch.arange(3), torch.tensor(lens)).int().cuda()
+    outputs = []
+    for runtime in (False, True):
+        k = torch.zeros(sum(lens), dim, dtype=ops.FP8_DTYPE, device="cuda")
+        scale = torch.zeros(sum(lens), 4, dtype=torch.uint8, device="cuda")
+        ops.cp_gather_indexer_k_quant_cache_triton(
+            cache, k, scale, table, cu, seq, runtime_blocks=runtime
+        )
+        outputs.append((k.view(torch.uint8), scale))
+    assert torch.equal(outputs[0][0], outputs[1][0])
+    assert torch.equal(outputs[0][1], outputs[1][1])

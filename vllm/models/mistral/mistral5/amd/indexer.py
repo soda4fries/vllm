@@ -24,7 +24,10 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
-from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
+from vllm.models.mistral.mistral5.amd import (
+    mtp_serving_mode,
+    use_exact_bf16_gemms,
+)
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _pow2_scale
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -643,6 +646,8 @@ class Mistral5Indexer(nn.Module):
                 skip_k_cache_insert=True,
                 cache_layout="NORMAL",
             )
+        # At TP2 the cache grows after warmup, past the block counts compiled.
+        self.runtime_block_gather = mtp_serving_mode(vllm_config) == "tp2"
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q, _ = self.wq_b(self.q_input_norm(hidden_states))
@@ -677,4 +682,32 @@ class Mistral5Indexer(nn.Module):
             self.weights_scale,
             self.q_amax_floor,
         )
-        return self.indexer_op.forward_hip(hidden_states, q_fp8, None, scaled_weights)
+        # SparseAttnIndexer.forward_hip's gfx950 call, with the gather choice.
+        op = self.indexer_op
+        return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
+            hidden_states,
+            prefix,
+            self.k_cache.kv_cache,
+            q_fp8,
+            None,
+            scaled_weights,
+            op.quant_block_size,
+            op.scale_fmt,
+            op.topk_tokens,
+            op.head_dim,
+            op.max_model_len,
+            op.max_total_seq_len,
+            op.topk_indices_buffer,
+            skip_k_cache_insert=op.skip_k_cache_insert,
+            compress_ratio=op.compress_ratio,
+            candidate_blocks=op.candidate_blocks,
+            candidate_block_size=op.candidate_block_size,
+            candidate_write=op.candidate_write,
+            use_pcp=op.use_pcp,
+            pcp_shard_decode_requests=op.pcp_shard_decode_requests,
+            cache_layout=op.cache_layout,
+            dcp_rank=op.dcp_rank,
+            dcp_world_size=op.dcp_world_size,
+            cp_interleave=op._parallel_config.cp_kv_cache_interleave_size,
+            runtime_block_gather=self.runtime_block_gather,
+        )

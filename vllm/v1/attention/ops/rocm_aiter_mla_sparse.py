@@ -450,6 +450,14 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     tl.store(dst_k_ptr + offset, val, mask=valid_block)
 
 
+@functools.cache
+def _gather_with_runtime_blocks():
+    return triton.jit(
+        _cp_gather_indexer_quant_cache_kernel.fn,
+        do_not_specialize=["num_tokens", "num_batches", "num_blocks"],
+    )
+
+
 def cp_gather_indexer_k_quant_cache_triton(
     k_cache: torch.Tensor,  # [num_blocks, block_size, head_dim + 4]
     k_fp8: torch.Tensor,
@@ -460,7 +468,10 @@ def cp_gather_indexer_k_quant_cache_triton(
     block_tile_size: int = 16,
     head_tile_size: int = 16,
     cache_layout: str | None = None,
+    runtime_blocks: bool = False,
 ):
+    """With `runtime_blocks`, the kernel takes the KV block count at run time
+    on gfx950 too, for a cache that grows after warmup."""
     num_tokens = k_fp8.size(0)
     block_size = k_cache.size(1)
     block_table_stride = block_table.stride(0)
@@ -493,7 +504,7 @@ def cp_gather_indexer_k_quant_cache_triton(
         block_tile_size,
         head_tile_size,
     )
-    if _ON_GFX950:
+    if _ON_GFX950 and not runtime_blocks:
         _cp_gather_indexer_quant_cache_gfx950_kernel[grid](
             *kernel_args,
             cu_seqlen.shape[0] - 1,
@@ -501,7 +512,12 @@ def cp_gather_indexer_k_quant_cache_triton(
             num_blocks,
         )
     else:
-        _cp_gather_indexer_quant_cache_kernel[grid](
+        kernel = (
+            _gather_with_runtime_blocks()
+            if runtime_blocks
+            else _cp_gather_indexer_quant_cache_kernel
+        )
+        kernel[grid](
             *kernel_args,
             num_tokens,
             cu_seqlen.shape[0] - 1,
@@ -1534,6 +1550,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    runtime_block_gather: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1564,6 +1581,7 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    runtime_block_gather: bool = False,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -1793,6 +1811,7 @@ def rocm_aiter_sparse_attn_indexer(
                     cu_lens,
                     token_to_seq=token_to_seq,
                     cache_layout=resolved_cache_layout,
+                    runtime_blocks=runtime_block_gather,
                 )
             if deinterleave_idx is not None:
                 from vllm.model_executor.layers.sparse_attn_indexer import (
