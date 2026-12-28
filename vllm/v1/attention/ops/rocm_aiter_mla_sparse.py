@@ -168,11 +168,12 @@ def _launch_aiter_top_k_per_row_prefill(
     row_ends: torch.Tensor,
     indices: torch.Tensor,
     topk_tokens: int,
+    stable: bool = False,
 ) -> None:
     from vllm._aiter_ops import rocm_aiter_ops
 
     rocm_aiter_ops.indexer_top_k_prefill(
-        logits, row_starts, row_ends, indices, topk_tokens
+        logits, row_starts, row_ends, indices, topk_tokens, stable=stable
     )
     _localize_aiter_prefill_topk(indices, row_starts)
 
@@ -1536,6 +1537,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    stable_topk: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1566,6 +1568,7 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    stable_topk: bool = False,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -1671,6 +1674,7 @@ def rocm_aiter_sparse_attn_indexer(
             dcp_rank=dcp_rank,
             dcp_world_size=dcp_world_size,
             cp_interleave=cp_interleave,
+            stable_topk=stable_topk,
         )
     layer_attn_metadata = attn_metadata[k_cache_prefix]
     assert isinstance(layer_attn_metadata, DeepseekV32IndexerMetadata)
@@ -1682,6 +1686,8 @@ def rocm_aiter_sparse_attn_indexer(
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
     topk_indices_buffer[: hidden_states.shape[0]] = -1
+    # Ties and emission order of the default top-k vary run to run.
+    stable_topk = stable_topk and rocm_aiter_ops.is_stable_indexer_top_k_supported()
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.
@@ -1845,7 +1851,7 @@ def rocm_aiter_sparse_attn_indexer(
 
             num_rows = logits.shape[0]
 
-            if rocm_aiter_ops.is_indexer_top_k_supported(
+            if stable_topk or rocm_aiter_ops.is_indexer_top_k_supported(
                 is_prefill=True,
                 compress_ratio=compress_ratio,
                 num_rows=num_rows,
@@ -1858,6 +1864,7 @@ def rocm_aiter_sparse_attn_indexer(
                     chunk.cu_seqlen_ke,
                     topk_indices,
                     topk_tokens,
+                    stable=stable_topk,
                 )
             else:
                 torch.ops._C.top_k_per_row_prefill(
@@ -1965,16 +1972,19 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
-        if rocm_aiter_ops.is_indexer_top_k_supported(
-            is_prefill=False,
-            compress_ratio=compress_ratio,
-            num_rows=num_rows,
-            max_valid_seq_len=max_compressed_seq_len,
-            topk_tokens=topk_tokens,
-        ) and not rocm_aiter_ops.dsv4_indexer_prefers_native_top_k(
-            num_rows=num_rows,
-            num_columns=logits.shape[1],
-            topk_tokens=topk_tokens,
+        if stable_topk or (
+            rocm_aiter_ops.is_indexer_top_k_supported(
+                is_prefill=False,
+                compress_ratio=compress_ratio,
+                num_rows=num_rows,
+                max_valid_seq_len=max_compressed_seq_len,
+                topk_tokens=topk_tokens,
+            )
+            and not rocm_aiter_ops.dsv4_indexer_prefers_native_top_k(
+                num_rows=num_rows,
+                num_columns=logits.shape[1],
+                topk_tokens=topk_tokens,
+            )
         ):
             rocm_aiter_ops.indexer_top_k_decode(
                 logits,
@@ -1982,6 +1992,7 @@ def rocm_aiter_sparse_attn_indexer(
                 decode_metadata.seq_lens.reshape(-1),
                 topk_indices,
                 topk_tokens,
+                stable=stable_topk,
             )
         else:
             torch.ops._C.top_k_per_row_decode(

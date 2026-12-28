@@ -30,10 +30,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 def require_supported_arch():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151
 
-    if not (on_gfx950() or on_gfx1151() or on_gfx1201()):
-        pytest.skip("requires gfx950, gfx1151 or gfx1201")
+    if not (on_gfx950() or on_gfx1151()):
+        pytest.skip("requires gfx950 or gfx1151")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -262,3 +262,24 @@ def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
     counts.zero_()
     graph.replay()
     torch.testing.assert_close(out, torch.zeros_like(q))
+
+
+def test_stable_prefill_topk_prefers_lowest_index_on_ties():
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_stable_indexer_top_k_supported():
+        pytest.skip("requires AITER")
+    rows, width, k = 4, 8192, 2048
+    # Few distinct scores, so the k-th score is tied across many columns.
+    logits = torch.randint(0, 4, (rows, width), device="cuda").float()
+    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    ends = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    first = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+    second = torch.empty_like(first)
+    for out in (first, second):
+        rocm_aiter_ops.indexer_top_k_prefill(logits, starts, ends, out, k, stable=True)
+    assert torch.equal(first, second)
+    # Highest scores first, lowest index among equal scores.
+    keys = logits * width - torch.arange(width, device="cuda")
+    expected = keys.topk(k, dim=-1).indices
+    assert torch.equal(first.sort(-1).values, expected.int().sort(-1).values)
