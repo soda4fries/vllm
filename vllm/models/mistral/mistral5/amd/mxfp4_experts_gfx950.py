@@ -10,6 +10,9 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.mistral.mistral5.amd.mxfp4_decode_gfx950 import (
     fused_mxfp4_experts_decode,
 )
+from vllm.models.mistral.mistral5.amd.mxfp4_fragment_gfx950 import (
+    fused_mxfp4_experts_fragment,
+)
 from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
     fused_mxfp4_experts_prefill,
     preshuffle_expert_weights,
@@ -18,6 +21,8 @@ from vllm.models.mistral.mistral5.amd.mxfp4_w2_skip_gfx950 import w2_to_rows
 
 # Larger batches run the prefill kernels.
 MAX_DECODE_TOKENS = 160
+# Prefill batches up to this size gather the activations into MFMA fragment order.
+MAX_FRAGMENT_TOKENS = 4096
 
 
 class MistralFlydslMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
@@ -81,7 +86,10 @@ class MistralFlydslMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
         args = (output, hidden_states, w1, s1, w2, s2, topk_ids, topk_weights)
-        if hidden_states.shape[0] <= MAX_DECODE_TOKENS:
+        tokens = hidden_states.shape[0]
+        if tokens <= MAX_DECODE_TOKENS:
             fused_mxfp4_experts_decode(*args, w2_rows=self.w2_rows)
+        elif tokens <= MAX_FRAGMENT_TOKENS:
+            fused_mxfp4_experts_fragment(*args)
         else:
             fused_mxfp4_experts_prefill(*args)

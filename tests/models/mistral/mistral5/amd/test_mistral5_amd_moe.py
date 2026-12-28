@@ -482,6 +482,28 @@ def test_flydsl_experts_match_triton(monkeypatch, nano_tp1_experts, tokens, skew
 
 
 @requires_gfx950
+@pytest.mark.parametrize("skewed", [False, True])
+@pytest.mark.parametrize("tokens", [161, 1024, 4096])
+def test_flydsl_fragment_experts_match_triton(nano_tp1_experts, tokens, skewed):
+    """The fragment-order prefill experts give the same bits as the Triton routes."""
+    from vllm.models.mistral.mistral5.amd.mxfp4_fragment_gfx950 import (
+        fused_mxfp4_experts_fragment,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
+        preshuffle_expert_weights,
+    )
+
+    shuffled = preshuffle_expert_weights(*nano_tp1_experts)
+    scale = torch.logspace(-2, 1, tokens, device="cuda")[:, None]
+    x = (torch.randn(tokens, 768, device="cuda") * scale).bfloat16()
+    ids, weights = _routes(tokens, skewed)
+    out = torch.full_like(x, float("nan"))
+    fused_mxfp4_experts_fragment(out, x, *shuffled, ids, weights)
+    down = _triton_routes(x, *nano_tp1_experts, ids, weights)
+    assert torch.equal(out, down.sum(dim=1).bfloat16())
+
+
+@requires_gfx950
 def test_flydsl_activation_keeps_fp8_codes():
     """Every BF16 gate value gives the FP8 codes and block scale of the tanh formula."""
     from vllm.models.mistral.mistral5.amd import mxfp4_prefill_gfx950 as flydsl
