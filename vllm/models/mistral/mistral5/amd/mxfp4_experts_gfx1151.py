@@ -4,8 +4,9 @@
 
 Batches of up to `MAX_DECODE_TOKENS` tokens run W1 with the clamped ReLU², then
 W2 from a K-major copy that skips zero activations. Larger batches run the
-FlyDSL prefill GEMMs on the row-major weights. Batches whose buffers pass the
-32-bit buffer offset limit run the parent's MXFP8 Triton experts.
+FlyDSL prefill GEMMs on the row-major weights, over expert-sorted routes from
+`SORTED_MIN_TOKENS` tokens. Batches whose buffers pass the 32-bit buffer offset
+limit run the parent's MXFP8 Triton experts.
 """
 
 import torch
@@ -22,6 +23,9 @@ from vllm.models.mistral.mistral5.amd.flydsl_moe_gfx1151 import (
     flydsl_sum_top10,
 )
 from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx1151 import grouped_prefill
+from vllm.models.mistral.mistral5.amd.mxfp4_prefill_sorted_gfx1151 import (
+    sorted_prefill,
+)
 from vllm.models.mistral.mistral5.amd.mxfp4_w1_gfx1151 import (
     TOPK,
     w1_gemv,
@@ -43,6 +47,8 @@ NUM_EXPERTS = 512
 MAX_DECODE_TOKENS = 48
 # Up to this many tokens, W1 runs one GEMV per route (grouped by expert).
 MAX_GEMV_TOKENS = 4
+# From this many tokens, prefill runs on compact expert-sorted routes.
+SORTED_MIN_TOKENS = 2560
 # The FlyDSL prefill kernels address their buffers with 32-bit byte offsets.
 MAX_PREFILL_TOKENS = ((1 << 31) - 1) // (TOPK * INTERMEDIATE * 2)
 
@@ -166,7 +172,8 @@ class Gfx1151Mxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
         act = workspace13.view(routes, INTERMEDIATE)
         down = workspace2.view(torch.float32).view(routes, HIDDEN)
         if tokens > MAX_DECODE_TOKENS:
-            grouped_prefill(
+            prefill = grouped_prefill if tokens < SORTED_MIN_TOKENS else sorted_prefill
+            prefill(
                 x,
                 w1,
                 self.w1_scale,

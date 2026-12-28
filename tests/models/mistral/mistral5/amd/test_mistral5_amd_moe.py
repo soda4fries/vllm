@@ -388,7 +388,7 @@ def _bf16_experts_reference(x, w1, s1, w2, s2, ids, weights, clamp):
     return out.to(x.dtype)
 
 
-@pytest.mark.parametrize("tokens", [1, 3, 5, 17, 48, 49, 300])
+@pytest.mark.parametrize("tokens", [1, 3, 5, 17, 48, 49, 300, 2560])
 def test_gfx1151_experts_match_reference(workspace_init, tokens):
     """NemoChonk-Nano's TP1 shape on BF16 activations: the decode kernels up
     to 48 tokens, the prefill GEMMs above."""
@@ -444,3 +444,36 @@ def test_gfx1151_experts_match_reference(workspace_init, tokens):
     torch.testing.assert_close(
         actual, expected, rtol=0.02, atol=0.01 * expected.abs().max().item()
     )
+
+
+def test_gfx1151_sorted_prefill_matches_grouped_prefill():
+    if not current_platform.is_device_capability((11, 5)):
+        pytest.skip("requires gfx1151")
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx1151 import (
+        grouped_prefill,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_sorted_gfx1151 import (
+        sorted_prefill,
+    )
+
+    torch.manual_seed(0)
+    device = "cuda"
+    tokens, e, h, i, topk = 2560, 512, 768, 4096, 10
+    w1 = torch.randint(0, 256, (e, i, h // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(0, 256, (e, h, i // 2), dtype=torch.uint8, device=device)
+    s1 = torch.randint(119, 124, (e, i, h // 32), dtype=torch.uint8, device=device)
+    s2 = torch.randint(119, 124, (e, h, i // 32), dtype=torch.uint8, device=device)
+    s1[:, 0, 0] = 1
+    s2[:, 0, 0] = 0
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16)
+    ids = torch.randint(0, e, (tokens, topk), device=device, dtype=torch.int32)
+    ids[::7, -1] = -1
+    weights = torch.rand(tokens, topk, device=device).masked_fill(ids < 0, 0.0)
+    outputs = []
+    for prefill in (grouped_prefill, sorted_prefill):
+        act = torch.empty(tokens * topk, i, device=device, dtype=torch.bfloat16)
+        down = torch.empty(tokens * topk, h, device=device, dtype=torch.float32)
+        out = torch.empty_like(x)
+        prefill(x, w1, s1, w2, s2, ids, weights, 16.0, act, down, out)
+        outputs.append(out)
+    assert torch.equal(outputs[0], outputs[1])
