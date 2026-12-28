@@ -264,37 +264,38 @@ def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
     torch.testing.assert_close(out, torch.zeros_like(q))
 
 
-@pytest.mark.parametrize("counted", [False, True])
-@pytest.mark.parametrize("tokens", [16, 300])
-def test_fp8_flydsl_gfx1151_prefill_matches_triton(tokens: int, counted: bool):
-    """The gfx1151 FlyDSL prefill kernel must match the Triton kernel."""
-    from vllm.platforms.rocm import on_gfx1151
-
-    if not on_gfx1151():
-        pytest.skip("requires gfx1151")
-    from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_prefill_gfx1151 import (
-        can_use_gfx1151_fp8_prefill,
-        flydsl_sparse_mqa_fp8_prefill_fwd,
-    )
-
+def _gfx1201_fp8_case(tokens: int):
     torch.manual_seed(0)
     rows, topk = 1000, 2048
     cache = torch.zeros((rows, 1, FP8_ROW_BYTES), device="cuda", dtype=torch.uint8)
     k = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)
     slots = torch.arange(rows, device="cuda", dtype=torch.int64)
     write_fp8_rows(k, torch.randn_like(k), cache.view(1, rows, -1), slots)
-    q = torch.randn((tokens, 16, 256), device="cuda", dtype=torch.bfloat16)
+    q = torch.randn((tokens, 8, 256), device="cuda", dtype=torch.bfloat16)
     indices = torch.randint(0, rows, (tokens, 1, topk), device="cuda").int()
     indices[..., -7:] = -1
-    counts = None
-    if counted:
-        counts = torch.randint(0, topk + 1, (tokens,), device="cuda").int()
-        counts[0] = 0
-    assert can_use_gfx1151_fp8_prefill(q, cache, indices, counts, None, None)
+    counts = torch.randint(0, topk + 1, (tokens,), device="cuda").int()
+    counts[0] = 0
+    return q, cache, indices, counts
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 3, 48, 300])
+def test_fp8_flydsl_gfx1201_matches_triton(tokens: int):
+    """The gfx1201 FlyDSL kernel (eight heads, two tokens per workgroup) must
+    match the Triton kernel."""
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("requires gfx1201")
+    from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_gfx1201 import (
+        sparse_mqa_fp8_fwd,
+    )
+
+    q, cache, indices, counts = _gfx1201_fp8_case(tokens)
     expected = triton_sparse_mqa_fp8_fwd(
         q, cache, indices, 256**-0.5, topk_length=counts, num_splits=1
     )
-    out, maxima, lse = flydsl_sparse_mqa_fp8_prefill_fwd(
+    out, maxima, lse = sparse_mqa_fp8_fwd(
         q, cache, indices, 256**-0.5, topk_length=counts
     )
     torch.testing.assert_close(out, expected[0], atol=0.016, rtol=0.016)
@@ -302,26 +303,23 @@ def test_fp8_flydsl_gfx1151_prefill_matches_triton(tokens: int, counted: bool):
     torch.testing.assert_close(lse, expected[2], atol=1e-3, rtol=1e-4)
 
 
-@pytest.mark.parametrize("tokens", [1, 4])
-def test_fp8_gfx1151_pipelined_decode_matches_sparse_mqa(monkeypatch, tokens: int):
-    """Up to four tokens run the pipelined kernel, bit-identical to `_sparse_mqa`."""
-    from vllm.models.mistral.mistral5.amd import sparse_mqa_triton
-    from vllm.platforms.rocm import on_gfx1151
+def test_fp8_flydsl_gfx1201_rows_do_not_depend_on_batch():
+    from vllm.platforms.rocm import on_gfx1201
 
-    if not on_gfx1151():
-        pytest.skip("requires gfx1151")
-    torch.manual_seed(0)
-    rows, topk = 4096, 2048
-    cache = torch.zeros((rows, 1, FP8_ROW_BYTES), device="cuda", dtype=torch.uint8)
-    k = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)
-    slots = torch.arange(rows, device="cuda", dtype=torch.int64)
-    write_fp8_rows(k, torch.randn_like(k), cache.view(1, rows, -1), slots)
-    q = torch.randn((tokens, 16, 256), device="cuda", dtype=torch.bfloat16)
-    indices = torch.randint(0, rows, (tokens, 1, topk), device="cuda").int()
-    indices[..., -7:] = -1
-    counts = torch.randint(1, topk + 1, (tokens,), device="cuda").int()
-    pipelined = triton_sparse_mqa_fp8_fwd(q, cache, indices, 256**-0.5, None, counts)
-    monkeypatch.setattr(sparse_mqa_triton, "_GFX1151_DECODE_TOKENS", 0)
-    expected = triton_sparse_mqa_fp8_fwd(q, cache, indices, 256**-0.5, None, counts)
-    for actual, reference in zip(pipelined, expected):
-        assert torch.equal(actual, reference)
+    if not on_gfx1201():
+        pytest.skip("requires gfx1201")
+    from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_gfx1201 import (
+        sparse_mqa_fp8_fwd,
+    )
+
+    q, cache, indices, counts = _gfx1201_fp8_case(300)
+    full = sparse_mqa_fp8_fwd(q, cache, indices, 256**-0.5, topk_length=counts)[0]
+    for start, end in ((0, 1), (0, 3), (1, 49), (5, 300)):
+        part = sparse_mqa_fp8_fwd(
+            q[start:end],
+            cache,
+            indices[start:end],
+            256**-0.5,
+            topk_length=counts[start:end],
+        )[0]
+        assert torch.equal(part, full[start:end])

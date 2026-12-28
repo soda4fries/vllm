@@ -224,16 +224,18 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         )
         if self.is_fp8:
             vllm_config = get_current_vllm_config()
+            from vllm.platforms.rocm import on_gfx1201
+
             if (
-                on_gfx1151()
-                and num_heads == 16
-                and vllm_config.parallel_config.tensor_parallel_size == 1
+                on_gfx1201()
+                and num_heads == 8
+                and vllm_config.parallel_config.tensor_parallel_size == 2
             ):
                 from vllm.models.mistral.mistral5.amd import (
-                    sparse_mqa_fp8_prefill_gfx1151 as fp8_prefill,
+                    sparse_mqa_fp8_gfx1201 as fp8_gfx1201,
                 )
 
-                self.kernel = fp8_prefill.sparse_mqa_fp8_fwd
+                self.kernel = fp8_gfx1201.sparse_mqa_fp8_fwd
             config = vllm_config.model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0)
