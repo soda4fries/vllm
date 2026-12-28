@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
@@ -42,6 +43,8 @@ def enabled(vllm_config: VllmConfig, config, moe, attn) -> bool:
     parallel = vllm_config.parallel_config
     return (
         moe.overlap
+        and not moe.route_up
+        and not envs.VLLM_BATCH_INVARIANT
         and getattr(attn, "gfx950_prefill", None) is not None
         and parallel.world_size_across_dp == 1
         and parallel.prefill_context_parallel_size == 1
