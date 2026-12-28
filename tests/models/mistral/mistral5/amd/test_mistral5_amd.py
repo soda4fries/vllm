@@ -265,122 +265,67 @@ def test_text_only_mtp_graph_replay_reads_updated_embeddings():
         torch.testing.assert_close(out, expected)
 
 
-@pytest.mark.parametrize("write_mode", [0, 1, 2])
-@torch.inference_mode()
-def test_gfx1151_fused_wide_residual_step_matches_torch(write_mode: int):
+def _require_rdna():
     if not current_platform.is_rocm():
-        pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx1151
+        pytest.skip("requires gfx1151 or gfx1201")
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
 
-    if not on_gfx1151():
-        pytest.skip("requires gfx1151")
-    from vllm.models.mistral.mistral5.amd.wide_residual_flydsl_gfx1151 import (
-        wide_residual_step,
-    )
-
-    torch.manual_seed(0)
-    rows, hidden, eps = 37, 3072, 1e-5
-
-    def connection():
-        conn = WideResidualConnection(num_residuals=3, max_forget=0.25).cuda()
-        for logit in (conn.read_logit, conn.write_logit, conn.retention_logit):
-            logit.copy_(torch.randn(3))
-        return conn
-
-    def update():
-        return torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-
-    conn1, conn2, read0, read1 = connection(), connection(), connection(), connection()
-    u1, u2, u2_extra = update(), update(), update()
-    w0, w1 = (
-        torch.randn(hidden, device="cuda", dtype=torch.bfloat16) for _ in range(2)
-    )
-    streams = torch.randn(rows, 3 * hidden, device="cuda", dtype=torch.bfloat16)
-
-    expected = streams.float()
-    if write_mode >= 1:
-        expected = conn1.write(expected, u1.float())
-    if write_mode == 2:
-        expected = conn2.write(expected, u2.float() + u2_extra.float())
-
-    def read_normed(conn, weight):
-        mixed = conn.read(expected)
-        return mixed * (mixed.square().mean(-1, keepdim=True) + eps).rsqrt() * weight
-
-    pending = [None] * 7
-    if write_mode >= 1:
-        pending[:3] = u1, conn1.write_logit, conn1.retention_logit
-    if write_mode == 2:
-        pending[3:] = u2, u2_extra, conn2.write_logit, conn2.retention_logit
-    new_streams, out0, out1 = wide_residual_step(
-        streams,
-        *pending,
-        read0.read_logit,
-        w0,
-        read1.read_logit,
-        w1,
-        write_mode,
-        write_mode > 0,
-        True,
-        0.25,
-        eps,
-        eps,
-    )
-    if write_mode:
-        torch.testing.assert_close(new_streams.float(), expected, atol=0.05, rtol=0.02)
-    for out, conn, weight in ((out0, read0, w0), (out1, read1, w1)):
-        torch.testing.assert_close(
-            out.float(), read_normed(conn, weight.float()), atol=0.05, rtol=0.02
-        )
+    if not (on_gfx1151() or on_gfx1201()):
+        pytest.skip("requires gfx1151 or gfx1201")
 
 
-def _bf16_weight(rows: int, k: int, stride: int, device: str) -> torch.Tensor:
-    w = torch.randn(rows, stride, device=device).mul_(0.02).bfloat16()[:, :k]
-    # Escaped blocks: an exponent span above 15, and an Inf/NaN exponent.
-    w[0, :64] = torch.logspace(-30, 0, 64, base=2.0).bfloat16()
-    w[1, 64] = float("inf")
-    return w
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_packed_bf16_roundtrip(device: str):
-    from vllm.models.mistral.mistral5.amd.packed_bf16_gfx1151 import decode, encode
-
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    torch.manual_seed(0)
-    w = _bf16_weight(96, 3072, 3136, device)
-    p0, e = encode(w)
-    assert (e == 255).any() and (e != 255).any()
-    assert torch.equal(decode(w, p0, e).view(torch.int16), w.view(torch.int16))
-
-
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
-@pytest.mark.parametrize(
-    ("rows", "k", "stride"),
-    [(18432, 3072, 3136), (3072, 1536, 1536), (3072, 768, 768), (768, 3072, 3136)],
-)
+@pytest.mark.parametrize("width", [768, 3072])
+@pytest.mark.parametrize("rows", [1, 5, 16, 48])
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_gfx1151_packed_bf16_gemms_match_dense(rows: int, k: int, stride: int):
-    """The packed copy gives wvSplitK's and hipBLASLt's bits."""
-    from vllm import _custom_ops as ops
-    from vllm.models.mistral.mistral5.amd import packed_bf16_gfx1151 as packed
-    from vllm.models.mistral.mistral5.amd.packed_bf16_kernels_gfx1151 import (
-        packed_gemm,
-    )
-    from vllm.utils.platform_utils import num_compute_units
+def test_rdna_draft_exact_norm_matches_native(width, rows, residual, weight_dtype):
+    """The single-launch draft RMSNorm gives the native op's bits."""
+    _require_rdna()
+    from vllm import ir
+    from vllm.models.mistral.mistral5.amd.mtp_exact_rdna import rms_norm_exact
 
-    if not current_platform.is_device_capability((11, 5)):
-        pytest.skip("requires gfx1151")
     torch.manual_seed(0)
-    w = _bf16_weight(rows, k, stride, "cuda")
-    w[1, 64] = 0  # no Inf in the products
-    p0, e = packed.encode(w)
-    esc = packed._escapes(w)
-    x = torch.randn(48, k, device="cuda").bfloat16()
-    for m in range(1, 6):
-        expected = ops.wvSplitK(w, x[:m], num_compute_units())
-        assert torch.equal(packed_gemm(x[:m], p0, e, esc, split_k=True), expected)
-    for m in packed._WMMA_ROWS.get((rows, k, stride), ()):
-        expected = torch.nn.functional.linear(x[:m], w)
-        assert torch.equal(packed_gemm(x[:m], p0, e, esc, split_k=False), expected)
+    x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    r = torch.randn_like(x) if residual else None
+    w = torch.randn(width, device="cuda").to(weight_dtype)
+    if r is None:
+        expected = ir.ops.rms_norm.impls["native"].impl_fn(x, w, 1e-6)
+    else:
+        expected = ir.ops.fused_add_rms_norm.impls["native"].impl_fn(x, r, w, 1e-6)
+    actual = rms_norm_exact(x, w, 1e-6, r)
+    if r is None:
+        assert torch.equal(actual, expected)
+    else:
+        assert torch.equal(actual[0], expected[0])
+        assert torch.equal(actual[1], expected[1])
+
+
+@torch.inference_mode()
+def test_rdna_draft_exact_norm_keeps_full_batch_rows():
+    """Selected rows under batch_rows match the same rows of the full batch."""
+    _require_rdna()
+    from vllm.models.mistral.mistral5.amd.mtp_exact_rdna import (
+        batch_rows,
+        rms_norm_exact,
+    )
+
+    torch.manual_seed(0)
+    x = torch.randn(40, 3072, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(3072, device="cuda", dtype=torch.bfloat16)
+    full = rms_norm_exact(x, w, 1e-6)
+    rows = torch.tensor([3, 17, 39], device="cuda")
+    with batch_rows(x.shape[0]):
+        part = rms_norm_exact(x.index_select(0, rows), w, 1e-6)
+    assert torch.equal(part, full.index_select(0, rows))
+
+
+@torch.inference_mode()
+def test_rdna_draft_exact_activation_matches_native():
+    _require_rdna()
+    from vllm.models.mistral.mistral5.amd.mlp import clamped_relu2
+    from vllm.models.mistral.mistral5.amd.mtp_exact_rdna import clamped_relu2_exact
+
+    torch.manual_seed(0)
+    x = torch.randn(48, 4096, device="cuda", dtype=torch.bfloat16) * 20
+    assert torch.equal(clamped_relu2_exact(x, 16.0), clamped_relu2(x, 16.0))

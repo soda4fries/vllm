@@ -4,7 +4,7 @@
 
 import copy
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import regex as re
 import torch
@@ -14,6 +14,7 @@ from transformers import PreTrainedConfig
 from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -33,6 +34,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
+from vllm.models.mistral.mistral5.amd import mtp_exact_rdna
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.model import (
     _map_mistral5_layer_subname,
@@ -42,13 +44,22 @@ from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
     check_packed_expert_load,
 )
-from vllm.models.mistral.mistral5.amd.packed_bf16_gfx1151 import use_packed_bf16_gemms
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
+    SparseMQAMetadata,
 )
 from vllm.platforms import current_platform
 
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
+
+
+def _on_rdna() -> bool:
+    """gfx1151 and gfx1201 run the draft eagerly with exact fused kernels."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
+    return on_gfx1151() or on_gfx1201()
 
 
 def map_mistral5_mtp_weight_name(
@@ -136,6 +147,8 @@ class Mistral5MTPDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        # Out-of-place add + RMSNorm for the shortcut path.
+        self.add_norm = ir.ops.fused_add_rms_norm
         if getattr(config, "index_topk", None) is None:
             raise ValueError("Mistral5MTP requires mtp.dsa with index_topk configured")
         self.self_attn = MistralSparseMQAAttention(
@@ -168,22 +181,26 @@ class Mistral5MTPDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`rows` keeps only those tokens after attention (see query_rows)."""
         if residual is None:
             residual = hidden_states
             normed_attn = self.input_layernorm(hidden_states)
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
+        attn_out = self.self_attn(normed_attn, query_rows=rows)
+        if rows is not None:
+            residual = residual.index_select(0, rows)
         shortcut_in = residual if self.has_shortcut else None
-        attn_out = self.self_attn(normed_attn)
         if shortcut_in is None:
             normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
         else:
             # The latent shortcut consumes the pre-attention residual. The
             # normal RMSNorm call donates its residual to the fused add op.
             norm = self.post_attention_layernorm
-            normed_ffn, residual = ir.ops.fused_add_rms_norm(
+            normed_ffn, residual = self.add_norm(
                 attn_out, residual, norm.weight.data, norm.variance_epsilon
             )
 
@@ -204,7 +221,8 @@ class Mistral5MTPDecoderLayer(nn.Module):
     dynamic_arg_dims={
         "hidden_states": 0,
         "inputs_embeds": 0,
-    }
+    },
+    enable_if=lambda vllm_config: not _on_rdna(),
 )
 class Mistral5MTPModel(nn.Module):
     """Inner model container for `Mistral5MTP` (shares target embeds/buffer)."""
@@ -273,6 +291,47 @@ class Mistral5MTPModel(nn.Module):
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
+        # A draft prefill only samples each request's last token, so a
+        # one-layer draft attends and runs its MLP for those rows alone. On
+        # gfx1201 the exact norms keep the full batch's reduction order and
+        # the other kernels round a row the same way at any row count, up to
+        # the decode kernels' 48 rows.
+        self.prefill_rows: torch.Tensor | None = None
+        self.max_select_tokens: int | None = None
+        parallel = vllm_config.parallel_config
+        if (
+            config.num_hidden_layers == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not vllm_config.lora_config
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
+            if on_gfx1151() and parallel.tensor_parallel_size == 1:
+                self.max_select_tokens = max_tokens
+            elif on_gfx1201() and parallel.tensor_parallel_size == 2:
+                self.max_select_tokens = 48
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """The speculator's [max_num_reqs] last-token rows of a draft prefill."""
+        if self.max_select_tokens is not None:
+            self.prefill_rows = rows
+            self.layers[str(self.layer_offset)].self_attn.attn.query_rows = rows
+
+    def _query_rows(self, tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """(selected rows, token_to_req) when only the last rows are sampled."""
+        if self.prefill_rows is None or tokens > cast(int, self.max_select_tokens):
+            return None
+        metadata = get_forward_context().attn_metadata
+        attn = self.layers[str(self.layer_offset)].self_attn.attn
+        if not isinstance(metadata, dict) or attn.layer_name not in metadata:
+            return None
+        md = cast(SparseMQAMetadata, metadata[attn.layer_name])
+        n = md.num_reqs
+        if 0 < n < tokens == md.num_actual_tokens and n <= self.prefill_rows.numel():
+            return self.prefill_rows[:n], md.token_to_req[:tokens]
+        return None
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -287,14 +346,21 @@ class Mistral5MTPModel(nn.Module):
             hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
+        selection = self._query_rows(x.shape[0])
+        rows = selection[0] if selection is not None else None
         residual: torch.Tensor | None = None
-        for i in range(self.config.num_hidden_layers):
-            layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual)
-        if residual is not None:
-            x, _ = self.norm(x, residual)
-        else:
-            x = self.norm(x)
+        with mtp_exact_rdna.batch_rows(x.shape[0] if rows is not None else None):
+            for i in range(self.config.num_hidden_layers):
+                layer = self.layers[str(self.layer_offset + i)]
+                x, residual = layer(x, residual, rows)
+            if residual is not None:
+                x, _ = self.norm(x, residual)
+            else:
+                x = self.norm(x)
+        if selection is not None:
+            # Every token of a request gets its request's row; only the last
+            # one is sampled. Padding can repeat request zero.
+            return x.index_select(0, selection[1].clamp(0, x.shape[0] - 1))
         return x
 
 
@@ -349,7 +415,10 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         finally:
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
-        use_packed_bf16_gemms(vllm_config, self.model)
+        if _on_rdna():
+            mtp_exact_rdna.install(self.model)
+            for layer in self.model.layers.values():
+                layer.add_norm = mtp_exact_rdna.add_norm
 
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         if cudagraph_mode is not None and cudagraph_mode.has_piecewise_cudagraphs():

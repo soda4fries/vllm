@@ -33,6 +33,8 @@ class ClampedReLU2FeedForward(nn.Module):
         if not math.isfinite(clamp_scale) or clamp_scale <= 0:
             raise ValueError("Mistral 5 requires a positive finite tanh clamp")
         self.clamp_scale = clamp_scale
+        # The eager RDNA draft swaps in its single-launch kernel.
+        self.activation = clamped_relu2
         self.w1 = ColumnParallelLinear(
             hidden_size,
             intermediate_size,
@@ -53,5 +55,5 @@ class ClampedReLU2FeedForward(nn.Module):
         self, hidden_states: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
         x, _ = self.w1(hidden_states)
-        x, _ = self.w2(clamped_relu2(x, self.clamp_scale))
+        x, _ = self.w2(self.activation(x, self.clamp_scale))
         return x

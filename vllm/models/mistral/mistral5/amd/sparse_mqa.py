@@ -123,6 +123,7 @@ register_backend("MISTRAL_SPARSE_MQA_AMD")(MistralSparseMQABackend)
 @dataclass
 class SparseMQAMetadata(AttentionMetadata):
     num_actual_tokens: int
+    num_reqs: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     token_to_req: torch.Tensor
@@ -155,6 +156,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         cm = common_attn_metadata
         return SparseMQAMetadata(
             cm.num_actual_tokens,
+            cm.num_reqs,
             cm.block_table_tensor,
             cm.slot_mapping,
             cm.token_to_req_indices(self.token_to_req_buffer),
@@ -171,6 +173,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
 
 class _SparseMQAAttentionLayer(AttentionLayer, Protocol):
     topk_indices_buffer: torch.Tensor
+    query_rows: torch.Tensor | None
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
@@ -280,11 +283,19 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             return output.zero_()
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
-        topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
+        sparse_layer = cast(_SparseMQAAttentionLayer, layer)
+        topk = sparse_layer.topk_indices_buffer[:tokens]
+        token_to_req = attn_metadata.token_to_req[:tokens]
+        if query.shape[0] < tokens:
+            # Only the query rows selected by the MTP draft remain.
+            assert sparse_layer.query_rows is not None
+            selected = sparse_layer.query_rows[: query.shape[0]]
+            topk = topk.index_select(0, selected)
+            token_to_req = token_to_req.index_select(0, selected)
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
         indices, counts = triton_convert_req_index_to_global_index(
-            attn_metadata.token_to_req[:tokens],
+            token_to_req,
             attn_metadata.block_table,
             topk,
             BLOCK_SIZE=page_size,
@@ -370,14 +381,21 @@ class MistralSparseMQAAttention(nn.Module):
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        # Set by an MTP draft that keeps only some query rows (see forward).
+        self.attn.register_buffer("query_rows", None, persistent=False)
 
     def forward(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
         normed_hidden_states: torch.Tensor | None = None,
+        query_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`query_rows` keeps only those queries; every token still writes its
+        KV row and top-k indices."""
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        if query_rows is not None:
+            q = q.index_select(0, query_rows)
         if self.indexer is not None:
             indexer_input = (
                 hidden_states if normed_hidden_states is None else normed_hidden_states
