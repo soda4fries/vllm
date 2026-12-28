@@ -488,3 +488,86 @@ def test_bf16_flydsl_prefill_matches_triton(tokens: int, heads: int, counted: bo
     )
     for a, e in zip(actual, expected):
         assert torch.equal(a, e)
+
+
+def test_stable_prefill_topk_prefers_lowest_index_on_ties():
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_stable_indexer_top_k_supported():
+        pytest.skip("requires AITER")
+    rows, width, k = 4, 8192, 2048
+    # Few distinct scores, so the k-th score is tied across many columns.
+    logits = torch.randint(0, 4, (rows, width), device="cuda").float()
+    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    ends = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    first = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+    second = torch.empty_like(first)
+    for out in (first, second):
+        rocm_aiter_ops.indexer_top_k_prefill(logits, starts, ends, out, k, stable=True)
+    assert torch.equal(first, second)
+    # Highest scores first, lowest index among equal scores.
+    keys = logits * width - torch.arange(width, device="cuda")
+    expected = keys.topk(k, dim=-1).indices
+    assert torch.equal(first.sort(-1).values, expected.int().sort(-1).values)
+
+
+@pytest.mark.parametrize("tokens,heads", [(1, 8), (4, 8), (8, 8), (4, 16)])
+def test_bf16_decode_matches_triton(tokens: int, heads: int):
+    """Two launches give the bytes of the remap, split and merge, on replay too."""
+    from vllm.models.mistral.mistral5.amd.sparse_mqa_bf16_decode_gfx950 import (
+        sparse_mqa_bf16_decode,
+        supported,
+    )
+
+    torch.manual_seed(tokens * heads)
+    page, stride_rows, blocks = 384, 480, 24
+
+    def randn(*shape):
+        return torch.randn(shape, device="cuda").to(torch.bfloat16)
+
+    cache = randn(blocks, stride_rows, 512)[:, :page]
+    rows, stride = flat_kv_row_view(cache, page)
+    table = torch.randperm(blocks, device="cuda").to(torch.int32)[None]
+    request = torch.zeros(tokens, dtype=torch.int32, device="cuda")
+    query = randn(tokens, heads, 256)
+    out, graph = torch.empty_like(query), torch.cuda.CUDAGraph()
+
+    def indices(length: int):
+        """Decode rows of one request: a valid prefix, then padding."""
+        topk = torch.full((tokens, 2048), -1, dtype=torch.int32, device="cuda")
+        for i in range(tokens):
+            n = max(length - i, 1)
+            topk[i, : min(n, 2048)] = torch.randperm(n, device="cuda")[:2048]
+        return topk
+
+    def ahead():
+        sparse_mqa_bf16_decode(
+            query, rows, topk, request, table, page, stride, 1 / 16, out
+        )
+
+    topk = indices(blocks * page)
+    assert supported(query, topk)
+    ahead()
+    with torch.cuda.graph(graph):
+        ahead()
+    for length in (blocks * page, 2049, 1300, 130, 33, 5, 1):
+        query.copy_(randn(*query.shape) * (1 + length % 3))
+        topk.copy_(indices(length))
+        graph.replay()
+        remapped, counts = triton_convert_req_index_to_global_index(
+            request,
+            table,
+            topk,
+            BLOCK_SIZE=page,
+            BLOCK_STRIDE_ROWS=stride,
+            NUM_TOPK_TOKENS=2048,
+            return_valid_counts=True,
+        )
+        expected, _, _ = triton_sparse_mqa_fwd(
+            query,
+            rows.unsqueeze(1),
+            remapped.unsqueeze(1),
+            1 / 16,
+            topk_length=counts,
+        )
+        assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8)), length

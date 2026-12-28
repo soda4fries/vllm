@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention import Attention
@@ -237,6 +238,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         )
         self.decode_kernel = self.kernel
         self.token_decode = None
+        self.bf16_decode = None
         if self.is_fp8:
             vllm_config = get_current_vllm_config()
             if (
@@ -265,6 +267,18 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             )
 
             self.kernel = bf16_prefill.sparse_mqa_bf16_fwd
+            config = get_current_vllm_config().model_config.hf_text_config
+            # The stable FP8 indexer top-k puts the valid keys of a row first.
+            if (
+                getattr(config, "dsa_fp8_indexer", True)
+                and rocm_aiter_ops.is_stable_indexer_top_k_supported()
+            ):
+                from vllm.models.mistral.mistral5.amd import (
+                    sparse_mqa_bf16_decode_gfx950 as bf16_decode,
+                )
+
+                bf16_decode.zero_row()  # Allocate outside graph pools.
+                self.bf16_decode = bf16_decode
 
     def do_kv_cache_update(
         self,
@@ -316,6 +330,22 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and self.token_decode.supported(query, topk, token_to_req, table, output)
         ):
             return self.token_decode.token_sparse_mqa_fp8_decode(
+                query,
+                rows,
+                topk,
+                token_to_req,
+                table,
+                page_size,
+                block_stride,
+                self.scale,
+                output,
+            )
+        if (
+            self.bf16_decode is not None
+            and attn_metadata.is_decode
+            and self.bf16_decode.supported(query, topk)
+        ):
+            return self.bf16_decode.sparse_mqa_bf16_decode(
                 query,
                 rows,
                 topk,
