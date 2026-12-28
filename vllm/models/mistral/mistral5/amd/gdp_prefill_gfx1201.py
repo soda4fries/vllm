@@ -18,6 +18,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
+
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 _LOG2E = math.log2(math.e)

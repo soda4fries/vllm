@@ -175,6 +175,98 @@ def test_decode_updates_padded_pool(
     torch.testing.assert_close(backing[0], original[0], atol=0, rtol=0)
 
 
+def _require_gfx1151() -> None:
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+
+
+@torch.inference_mode()
+def test_gfx1151_prefill_matches_reference() -> None:
+    _require_gfx1151()
+    from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx1151
+
+    # Includes an empty sequence and sequences crossing a 16-token chunk.
+    offsets = [0, 5, 5, 72]
+    inputs = _inputs(offsets[-1], updates=3, qk_heads=2, v_heads=2)
+    initial_state = 0.05 * torch.randn(3, 2, 64, 128, device="cuda")
+    starts = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    assert gdp_prefill_gfx1151.can_use_gdp_prefill(*inputs, initial_state, starts)
+    output, final = gdp_prefill_gfx1151.gdp_prefill(*inputs, initial_state, starts)
+
+    ref_output, ref_state = [], []
+    for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        out, snapshots = _reference_window(
+            *(x[start:end] for x in inputs), initial_state[i]
+        )
+        ref_output.append(out)
+        ref_state.append(snapshots[-1] if end > start else initial_state[i])
+    torch.testing.assert_close(
+        output.float(), torch.cat(ref_output), atol=3e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(final, torch.stack(ref_state), atol=5e-3, rtol=3e-2)
+
+
+@torch.inference_mode()
+def test_gfx1151_conv_prefill_matches_triton() -> None:
+    _require_gfx1151()
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+    from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx1151
+
+    # The fused path covers one TP1 Mistral 5 Nano layer: 24 heads.
+    heads, updates, tokens = 24, 3, 300
+    columns = [heads * 128, heads * updates * 128, heads * updates * 64]
+    dim = sum(columns)
+    offsets = [0, 100, 100, tokens]
+    starts = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    slots = torch.tensor([3, 1, 4], device="cuda", dtype=torch.int32)
+    has_state = torch.tensor([True, False, True], device="cuda")
+    x = torch.randn(tokens, dim + 64, device="cuda", dtype=torch.bfloat16)[:, :dim]
+    weight = torch.randn(dim, 4, device="cuda", dtype=torch.bfloat16) * 0.5
+    conv_state = torch.randn(6, dim, 3, device="cuda", dtype=torch.bfloat16)
+    ssm = 0.05 * torch.randn(6, heads, 64, 128, device="cuda")
+    logits = torch.randn(tokens, heads * (1 + updates), device="cuda")
+    decay, beta = logits.split([heads, heads * updates], dim=-1)
+    g = -0.4 * F.softplus(decay)
+    beta = beta.unflatten(-1, (heads, updates)).sigmoid()
+
+    ref_conv, ref_ssm = conv_state.clone(), ssm.clone()
+    mixed = causal_conv1d_fn(
+        x.transpose(0, 1),
+        weight,
+        bias=None,
+        activation="silu",
+        conv_states=ref_conv,
+        has_initial_state=has_state,
+        cache_indices=slots,
+        query_start_loc=starts,
+    ).transpose(0, 1)
+    q, k, v = mixed.split(columns, dim=-1)
+    initial_state = ref_ssm[slots]
+    initial_state.masked_fill_(~has_state[:, None, None, None], 0)
+    expected, final = gdp.gated_delta_net_prefill(
+        q.unflatten(-1, (heads, 128)),
+        k.unflatten(-1, (heads, updates, 128)),
+        v.unflatten(-1, (heads, updates, 64)),
+        g,
+        beta,
+        initial_state,
+        starts,
+    )
+    ref_ssm[slots] = final
+
+    out = torch.empty(tokens, heads, 64, device="cuda", dtype=torch.bfloat16)
+    assert gdp_prefill_gfx1151.try_gdp_conv_prefill(
+        x, weight, conv_state, g, beta, ssm, slots, has_state, starts, out
+    )
+    torch.testing.assert_close(conv_state, ref_conv, atol=0, rtol=0)
+    torch.testing.assert_close(out.float(), expected.float(), atol=3e-3, rtol=2e-2)
+    torch.testing.assert_close(ssm, ref_ssm, atol=5e-3, rtol=3e-2)
+
+
 def _require_gfx1201() -> None:
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")

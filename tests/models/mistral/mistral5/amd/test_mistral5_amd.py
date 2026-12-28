@@ -29,12 +29,14 @@ def _mock_rocm_arch(monkeypatch, arch: str) -> None:
         sys.modules,
         "vllm.platforms.rocm",
         SimpleNamespace(
-            on_gfx950=lambda: arch == "gfx950", on_gfx1151=lambda: arch == "gfx1151"
+            on_gfx950=lambda: arch == "gfx950",
+            on_gfx1151=lambda: arch == "gfx1151",
+            on_gfx1201=lambda: arch == "gfx1201",
         ),
     )
 
 
-@pytest.fixture(params=["gfx950", "gfx1151"])
+@pytest.fixture(params=["gfx950", "gfx1151", "gfx1201"])
 def rocm_mistral5_config(monkeypatch, request):
     _mock_rocm_arch(monkeypatch, request.param)
     return SimpleNamespace(
@@ -61,7 +63,7 @@ def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_mistral5_c
 
 def test_amd_config_rejects_other_archs(rocm_mistral5_config, monkeypatch):
     _mock_rocm_arch(monkeypatch, "gfx942")
-    with pytest.raises(NotImplementedError, match="gfx950 or gfx1151"):
+    with pytest.raises(NotImplementedError, match="gfx950, gfx1151 or gfx1201"):
         verify_device(rocm_mistral5_config)
 
 
@@ -261,6 +263,75 @@ def test_text_only_mtp_graph_replay_reads_updated_embeddings():
         out = draft(input_ids, positions, hidden)
         expected = hidden + input_ids[:, None]
         torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.parametrize("write_mode", [0, 1, 2])
+@torch.inference_mode()
+def test_gfx1151_fused_wide_residual_step_matches_torch(write_mode: int):
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.models.mistral.mistral5.amd.wide_residual_flydsl_gfx1151 import (
+        wide_residual_step,
+    )
+
+    torch.manual_seed(0)
+    rows, hidden, eps = 37, 3072, 1e-5
+
+    def connection():
+        conn = WideResidualConnection(num_residuals=3, max_forget=0.25).cuda()
+        for logit in (conn.read_logit, conn.write_logit, conn.retention_logit):
+            logit.copy_(torch.randn(3))
+        return conn
+
+    def update():
+        return torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+
+    conn1, conn2, read0, read1 = connection(), connection(), connection(), connection()
+    u1, u2, u2_extra = update(), update(), update()
+    w0, w1 = (
+        torch.randn(hidden, device="cuda", dtype=torch.bfloat16) for _ in range(2)
+    )
+    streams = torch.randn(rows, 3 * hidden, device="cuda", dtype=torch.bfloat16)
+
+    expected = streams.float()
+    if write_mode >= 1:
+        expected = conn1.write(expected, u1.float())
+    if write_mode == 2:
+        expected = conn2.write(expected, u2.float() + u2_extra.float())
+
+    def read_normed(conn, weight):
+        mixed = conn.read(expected)
+        return mixed * (mixed.square().mean(-1, keepdim=True) + eps).rsqrt() * weight
+
+    pending = [None] * 7
+    if write_mode >= 1:
+        pending[:3] = u1, conn1.write_logit, conn1.retention_logit
+    if write_mode == 2:
+        pending[3:] = u2, u2_extra, conn2.write_logit, conn2.retention_logit
+    new_streams, out0, out1 = wide_residual_step(
+        streams,
+        *pending,
+        read0.read_logit,
+        w0,
+        read1.read_logit,
+        w1,
+        write_mode,
+        write_mode > 0,
+        True,
+        0.25,
+        eps,
+        eps,
+    )
+    if write_mode:
+        torch.testing.assert_close(new_streams.float(), expected, atol=0.05, rtol=0.02)
+    for out, conn, weight in ((out0, read0, w0), (out1, read1, w1)):
+        torch.testing.assert_close(
+            out.float(), read_normed(conn, weight.float()), atol=0.05, rtol=0.02
+        )
 
 
 def _bf16_weight(rows: int, k: int, stride: int, device: str) -> torch.Tensor:
