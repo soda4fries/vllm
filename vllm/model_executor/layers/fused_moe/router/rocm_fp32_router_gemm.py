@@ -4,12 +4,14 @@
 
 gfx950: low-token native kernel (FP32 or BF16 weights).
 gfx1250: aiter tuned GEMM for BF16 weights at any token count.
+gfx1201: FlyDSL kernel for the 512-expert, 3072-wide FP32 router with BF16
+input, with one reduction order at every token count.
 """
 
 import torch
 
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_gfx1201
 from vllm.triton_utils import tl, triton
 
 _MAX_TOKENS = 32
@@ -17,6 +19,9 @@ _MAX_TOKENS = 32
 _MAX_MACS = 1 << 27
 # Above this num_tokens * num_experts, hipBLASLt wins for BF16 weights.
 _MAX_BF16_TOKEN_EXPERTS = 8192
+# gfx1201 router shape (num_experts, hidden_size); larger batches use F.linear.
+_GFX1201_SHAPE = (512, 3072)
+_GFX1201_MAX_TOKENS = 4096
 
 
 @triton.jit
@@ -109,12 +114,30 @@ def can_use_rocm_fp32_router_gemm(
     return True
 
 
+def _is_gfx1201_router(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+) -> bool:
+    return (
+        on_gfx1201()
+        and router_weight.shape == _GFX1201_SHAPE
+        and router_weight.dtype == torch.float32
+        and hidden_states.dtype == torch.bfloat16
+    )
+
+
 def _validate_inputs(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
 ) -> None:
-    if not current_platform.is_rocm() or not (get_cdna_version() >= 4):
-        raise RuntimeError("rocm_fp32_router_gemm requires ROCm gfx950 or gfx1250")
+    gfx1201 = current_platform.is_rocm() and _is_gfx1201_router(
+        hidden_states, router_weight
+    )
+    if not current_platform.is_rocm() or not (get_cdna_version() >= 4 or gfx1201):
+        raise RuntimeError(
+            "rocm_fp32_router_gemm requires ROCm gfx950 or gfx1250, "
+            "or the gfx1201 router shape"
+        )
     if get_cdna_version() >= 5:
         # gfx1250 runs aiter tgemm, so it needs aiter; without it the caller
         # falls back to torch.mm.
@@ -143,6 +166,10 @@ def _validate_inputs(
             or router_weight.dtype != torch.bfloat16
         ):
             raise ValueError("gfx1250 router GEMM needs BF16 inputs and weights")
+        return
+    if gfx1201:
+        if not 0 <= hidden_states.shape[0] <= _GFX1201_MAX_TOKENS:
+            raise ValueError(f"num_tokens must be in [0, {_GFX1201_MAX_TOKENS}]")
         return
     if not 0 <= hidden_states.shape[0] <= _MAX_TOKENS:
         raise ValueError(f"num_tokens must be in [0, {_MAX_TOKENS}]")
@@ -178,6 +205,17 @@ def rocm_fp32_router_gemm(
         from aiter.tuned_gemm import tgemm
 
         return tgemm.mm(hidden_states, router_weight, otype=torch.float32)
+    if _is_gfx1201_router(hidden_states, router_weight):
+        from vllm.model_executor.layers.fused_moe.router import (
+            rocm_fp32_router_gemm_gfx1201 as gfx1201,
+        )
+
+        output = hidden_states.new_empty(
+            (hidden_states.shape[0], router_weight.shape[0]), dtype=torch.float32
+        )
+        if hidden_states.shape[0]:
+            gfx1201.router_gemm(hidden_states, router_weight, output)
+        return output
     num_tokens = hidden_states.shape[0]
     hidden_size = hidden_states.shape[1]
     num_experts = router_weight.shape[0]

@@ -90,10 +90,12 @@ class GateLinear(ReplicatedLinear):
             current_platform.is_device_capability_family(120)
         )
         cdna_version = 0
+        gfx1201 = False
         if current_platform.is_rocm():
-            from vllm.platforms.rocm import get_cdna_version
+            from vllm.platforms.rocm import get_cdna_version, on_gfx1201
 
             cdna_version = get_cdna_version()
+            gfx1201 = on_gfx1201()
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         can_use_specialized_kernels = (
             current_platform.is_cuda()
@@ -143,8 +145,10 @@ class GateLinear(ReplicatedLinear):
                     and (is_hopper or is_blackwell)
                     and (input_size, output_size) in self.FP32_SUPPORTED_SHAPES
                 )
-                # FP32 weights: gfx950 only. The gfx1250 path needs BF16 weights.
+                # FP32 weights: gfx950, and one gfx1201 shape. The gfx1250 path
+                # needs BF16 weights.
                 or cdna_version == 4
+                or (gfx1201 and (input_size, output_size) == (3072, 512))
             )
         )
         self.allow_bf16x3_router_gemm = (
@@ -615,10 +619,14 @@ def fp32_router_gemm_dispatch_impl(
             can_use_rocm_fp32_router_gemm,
             rocm_fp32_router_gemm,
         )
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1201
 
-        # gfx1250's path (aiter tgemm) has no token limit.
-        if x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS or get_cdna_version() >= 5:
+        # gfx1250's path (aiter tgemm) has no token limit; gfx1201's has its own.
+        if (
+            x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS
+            or get_cdna_version() >= 5
+            or on_gfx1201()
+        ):
             x = x.contiguous()
             if can_use_rocm_fp32_router_gemm(x, weight):
                 return rocm_fp32_router_gemm(x, weight)

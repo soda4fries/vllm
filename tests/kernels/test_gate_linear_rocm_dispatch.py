@@ -32,6 +32,7 @@ def _make_gate(
     output_size: int = 64,
     on_gfx950: bool = False,
     on_gfx1250: bool = False,
+    on_gfx1201: bool = False,
     parallel_world_size: int = 1,
 ) -> GateLinear:
     """Build a GateLinear with platform predicates mocked, no GPU needed."""
@@ -58,6 +59,7 @@ def _make_gate(
 
         monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: on_gfx950)
         monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: on_gfx1250)
+        monkeypatch.setattr(rocm_platform, "on_gfx1201", lambda: on_gfx1201)
         # get_cdna_version checks gfx90a/gfx942 first, so patch it too, or the
         # host's own arch leaks in on MI250/MI300 boxes.
         monkeypatch.setattr(
@@ -143,6 +145,24 @@ def test_rocm_gfx950_enables_fp32_router_gemm(
     )
     assert gate.allow_fp32_router_gemm
     assert not gate.allow_cublas_router_gemm
+
+
+@pytest.mark.parametrize(
+    ("input_size", "output_size", "enabled"),
+    [(3072, 512, True), (3072, 256, False), (2560, 512, False)],
+)
+def test_rocm_gfx1201_fp32_router_gemm_only_for_its_shape(
+    monkeypatch, input_size: int, output_size: int, enabled: bool
+) -> None:
+    gate = _make_gate(
+        monkeypatch,
+        is_rocm=True,
+        params_dtype=torch.float32,
+        input_size=input_size,
+        output_size=output_size,
+        on_gfx1201=True,
+    )
+    assert gate.allow_fp32_router_gemm == enabled
 
 
 @pytest.mark.parametrize("ep_size", [2, 4, 8])
