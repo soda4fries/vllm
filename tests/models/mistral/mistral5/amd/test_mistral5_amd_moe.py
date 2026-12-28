@@ -630,3 +630,29 @@ def test_route_sum_norm_matches_sum_then_rms_norm(default_vllm_config, tokens):
     out = torch.empty_like(summed)
     sum_top10_rms_norm(down, ids, norm.weight, norm.variance_epsilon, out)
     assert torch.equal(out, norm(summed))
+
+
+@requires_gfx950
+@pytest.mark.parametrize("rows", [40, 64, 72, 128])
+def test_route_glue_matches_router_and_down_gemms(rows):
+    """One launch gives the bits of the BF16x3 router GEMM and the down GEMM."""
+    from vllm.model_executor.layers.fused_moe.router import bf16x3_router_gemm_rocm
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        rocm_bf16x3_router_gemm_dispatch_impl,
+    )
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.models.mistral.mistral5.amd.route_glue_gfx950 import (
+        _project,
+        pack_weights,
+    )
+
+    torch.manual_seed(0)
+    x = torch.randn(rows, 3072, device="cuda").bfloat16()
+    gate = (0.05 * torch.randn(512, 3072, device="cuda")).bfloat16().float()
+    split = bf16x3_router_gemm_rocm.split_bf16x3(gate)
+    assert not split[1:].any()
+    down = (0.05 * torch.randn(768, 3072, device="cuda")).bfloat16()
+    packed = pack_weights(split[0], down)
+    logits, latent = _project(x, packed, gate, split, down)
+    assert torch.equal(logits, rocm_bf16x3_router_gemm_dispatch_impl(x, gate, split))
+    assert torch.equal(latent, rocm_unquantized_gemm_impl(x, down))

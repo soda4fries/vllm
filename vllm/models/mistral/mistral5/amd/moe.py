@@ -22,7 +22,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.mistral.mistral5.amd import moe_overlap_gfx950 as overlap_ops
-from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
+from vllm.models.mistral.mistral5.amd import route_glue_gfx950
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
     normalized_route_sum,
@@ -211,8 +211,6 @@ class MistralLatentMoE(nn.Module):
         # Routed experts that skip their reduction reduce in forward instead.
         self.overlap = overlap and self.experts.moe_config.skip_final_all_reduce
         self.tp2_shared = self.overlap and uses_wide_residual and tp2
-        # The decoder layer sets this beside a GDP mixer with a fused prefill.
-        self.scan_fork = False
         self.prefill_overlap = self.tp2_shared
         # Set by the decoder layer for TP1 prefill, see pair_with_mixer.
         self.mixer_overlap = False
@@ -243,6 +241,12 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results and not self.tp2_shared,
         )
+        # The router and down weights packed for route_glue_gfx950, when plain.
+        self.route_weight: torch.Tensor | None
+        self.register_buffer("route_weight", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        route_glue_gfx950.prepare(self)
 
     def pair_with_mixer(self, mixer: nn.Module, gdp: bool) -> None:
         """Overlap the routed experts of long TP1 prefills with `mixer`.
@@ -269,8 +273,13 @@ class MistralLatentMoE(nn.Module):
 
         With `normed` (TP1 only) the latent norm is applied too.
         """
-        router_logits, _ = self.gate(router_input)
-        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        if self.route_weight is not None and router_input is down_proj_input:
+            router_logits, routed_input = route_glue_gfx950.route_gemm(
+                self, router_input
+            )
+        else:
+            router_logits, _ = self.gate(router_input)
+            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         if not normed:
             return self.experts(routed_input, router_logits)
         norm = self.routed_expert_norm
