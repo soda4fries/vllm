@@ -131,6 +131,7 @@ class MistralLatentMoE(nn.Module):
         )
         if (
             current_platform.is_device_capability((11, 5))
+            and vllm_config.speculative_config is not None
             and (hidden_size, num_experts) == (3072, 512)
             and type(self.gate.quant_method) is UnquantizedLinearMethod
             and self.gate.weight.dtype == torch.float32
