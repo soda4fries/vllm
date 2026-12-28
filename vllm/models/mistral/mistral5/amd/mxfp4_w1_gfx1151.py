@@ -28,6 +28,7 @@ from vllm.models.mistral.mistral5.amd.flydsl_moe_gfx1151 import (
     _pack_bf16_pair,
     _perm,
     _raw_load_i32,
+    _raw_load_v2i32,
     _raw_load_v4i32,
     _raw_store_v4i32,
     _wave32_any,
@@ -94,6 +95,13 @@ def _dot32(w, x, scale, acc):
     return fx.Float32(fmath.fma(tot.ir_value(), sf.ir_value(), acc.ir_value()))
 
 
+def _w1_exponent(row_word, g):
+    """Exponent of block `g` of a packed W1 scale row that did not escape."""
+    lo, hi = row_word[0], row_word[1]
+    code = (g < 16).select(lo, hi) >> ((g & 15) * 2)
+    return ((hi >> 16) & 255) + (code & 3)
+
+
 def _activate(val, clamp):
     gate = val.to(fx.BFloat16).to(fx.Float32)
     t = clamp * fx.math.tanh(gate / clamp)
@@ -102,10 +110,11 @@ def _activate(val, clamp):
 
 
 @functools.cache
-def _build_w1_gemv(GROUPED: bool):
+def _build_w1_gemv(GROUPED: bool, PACKED: bool):
     """Eight lanes split K for each of four columns per wave, four waves per
     workgroup. `GROUPED` reads a route list sorted by expert, so each expert's
-    weights are loaded once for all of its routes."""
+    weights are loaded once for all of its routes. `PACKED` reads the
+    `pack_scales` W1 rows, none of them escaped, instead of E8M0 bytes."""
     GROUPS = K // 32
     LANES = 8
     SUB = 32 // LANES
@@ -152,12 +161,17 @@ def _build_w1_gemv(GROUPED: bool):
                 words = []
                 scales = []
                 offsets = []
+                if const_expr(PACKED):
+                    row_word = _raw_load_v2i32(sc, (e * N + n_base) * 8)
                 for st in range_constexpr(STEPS):
                     g = lane + st * LANES
                     offsets.append(g)
                     base = (e * N + n_base) * GROUPS + g
                     words.append(_raw_load_v4i32(q, base * 16, 0, _NT_LOAD_AUX))
-                    scales.append(_load_u8(sc, base))
+                    if const_expr(PACKED):
+                        scales.append(_w1_exponent(row_word, g))
+                    else:
+                        scales.append(_load_u8(sc, base))
                 fx.rocdl.sched_barrier(0)
                 for it in range(count):
                     route = fx.rocdl.s_buffer_load(idx, (slot + it) * 2 + 1)
@@ -177,6 +191,8 @@ def _build_w1_gemv(GROUPED: bool):
             row = slot // TOPK
             acc = fx.make_rmem_tensor(1, fx.Float32)
             acc.fill(0)
+            if const_expr(PACKED):
+                row_word = _raw_load_v2i32(sc, (e * N + n_base) * 8)
             for st in range(STEPS):
                 g = lane + st * LANES
                 x_off = (row * GROUPS + g) * 64
@@ -185,7 +201,10 @@ def _build_w1_gemv(GROUPED: bool):
                 ]
                 base = (e * N + n_base) * GROUPS + g
                 word = _raw_load_v4i32(q, base * 16, 0, _NT_LOAD_AUX)
-                scale = _load_u8(sc, base)
+                if const_expr(PACKED):
+                    scale = _w1_exponent(row_word, g)
+                else:
+                    scale = _load_u8(sc, base)
                 fx.rocdl.sched_barrier(0)
                 acc[0] = _dot32(word, x_step, scale, acc[0])
             val = acc[0]
@@ -222,11 +241,12 @@ def w1_gemv(
     clamp: float,
 ) -> None:
     """`out[route] = act(x[route // 10] @ w1[expert].T)`; `groups` is the
-    expert-sorted route list from `group_routes`, or None for one token."""
-    _build_w1_gemv(groups is not None)(
+    expert-sorted route list from `group_routes`, or None for one token. `s1`
+    is E8M0 `[E, N, K / 32]` uint8 or packed `[E, N, 2]` int32 scales."""
+    _build_w1_gemv(groups is not None, s1.dtype == torch.int32)(
         x.view(-1).view(torch.int32),
         w1.view(-1).view(torch.int32),
-        s1.view(-1),
+        s1.view(-1).view(torch.uint8),
         out.view(-1),
         (topk_ids if groups is None else groups).view(-1),
         float(clamp),

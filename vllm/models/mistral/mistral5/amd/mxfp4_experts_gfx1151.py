@@ -3,7 +3,8 @@
 """NemoChonk-Nano's packed MXFP4 experts on gfx1151, on BF16 activations.
 
 Batches of up to `MAX_DECODE_TOKENS` tokens run W1 with the clamped ReLU², then
-W2 from a K-major copy that skips zero activations. Larger batches run the
+W2 from a K-major copy that skips zero activations, both reading packed scales
+when the checkpoint's scales pack. Larger batches run the
 FlyDSL prefill GEMMs on the row-major weights, over expert-sorted routes from
 `SORTED_MIN_TOKENS` tokens. Batches whose buffers pass the 32-bit buffer offset
 limit run the parent's MXFP8 Triton experts.
@@ -12,6 +13,7 @@ limit run the parent's MXFP8 Triton experts.
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
     RocmTritonMxfp4Mxfp8Experts,
@@ -21,6 +23,12 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.mistral.mistral5.amd.flydsl_moe_gfx1151 import (
     flydsl_compact_sort,
     flydsl_sum_top10,
+)
+from vllm.models.mistral.mistral5.amd.mxfp4_packed_scales_gfx1151 import (
+    pack_scales,
+    packed_experts,
+    w1_escapes,
+    w2_packed_gemv,
 )
 from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx1151 import grouped_prefill
 from vllm.models.mistral.mistral5.amd.mxfp4_prefill_sorted_gfx1151 import (
@@ -42,6 +50,8 @@ from vllm.models.mistral.mistral5.amd.mxfp4_w2_zskip_gfx1151 import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 NUM_EXPERTS = 512
 MAX_DECODE_TOKENS = 48
@@ -117,11 +127,40 @@ class Gfx1151Mxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
             return False, f"decode kernels are built for one shape, got {shape}"
         return True, None
 
+    # Decode scales packed by `pack_scales`, if the checkpoint's scales pack.
+    packed_scales: tuple[torch.Tensor, torch.Tensor] | None = None
+    # No packed W1 row escaped, so the W1 GEMV can read the packed rows too.
+    packs_w1 = False
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Prefill keeps the row-major W2; decode reads a K-major copy.
         w2, s2 = repack_w2_k_major(layer.w2_weight, layer.w2_weight_scale)
         self.w2_k_major = refill_derived(layer, "_experts_w2_k_major", w2)
         self.s2_k_major = refill_derived(layer, "_experts_s2_k_major", s2)
+        packed = pack_scales(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+        )
+        if packed is None:
+            if self.packed_scales is not None:
+                raise ValueError("Reloaded expert scales no longer pack")
+            logger.warning_once("gfx1151 expert scales do not pack, keeping E8M0")
+            return
+        p1, p2, kept = packed
+        packs_w1 = not w1_escapes(p1)
+        if self.packed_scales is None:
+            self.packs_w1 = packs_w1
+        elif self.packs_w1 and not packs_w1:
+            raise ValueError("Reloaded W1 expert scales no longer pack")
+        # Captured graphs read these tensors across a layerwise reload.
+        self.packed_scales = (
+            refill_derived(layer, "_experts_packed_s1", p1),
+            refill_derived(layer, "_experts_packed_s2", p2),
+        )
+        logger.info_once("Using gfx1151 packed MXFP4 expert scales")
+        logger.debug("Expert scale rows kept as E8M0: %d", kept)
 
     def apply(
         self,
@@ -186,6 +225,38 @@ class Gfx1151Mxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
                 down,
                 output,
             )
+            return
+        packed = self.packed_scales
+        if tokens > MAX_GEMV_TOKENS and packed is not None:
+            packed_experts(
+                x,
+                w1,
+                self.w1_scale,
+                self.w2_k_major,
+                self.s2_k_major,
+                *packed,
+                topk_ids,
+                topk_weights.contiguous(),
+                clamp,
+                act,
+                down,
+                output,
+            )
+            return
+        if tokens <= MAX_GEMV_TOKENS and packed is not None and self.packs_w1:
+            groups = group_routes(topk_ids) if tokens > 1 else None
+            w1_gemv(x, w1, packed[0], act, topk_ids, groups, clamp)
+            w2_packed_gemv(
+                act,
+                self.w2_k_major,
+                self.s2_k_major,
+                packed[1],
+                down,
+                topk_ids,
+                groups,
+                topk_weights.contiguous(),
+            )
+            flydsl_sum_top10(down, tokens, output)
             return
         if tokens > MAX_GEMV_TOKENS:
             max_mt = 1 if tokens <= 16 else 3

@@ -109,6 +109,23 @@ def _raw_load_i32(ptr, voff_bytes, imm_bytes=0, aux=0):
     return fx.Int32(res)
 
 
+def _raw_load_v2i32(ptr, voff_bytes, aux=0):
+    rsrc = fx.rocdl.get_buffer_rsrc(ptr)
+    res = llvm.call_intrinsic(
+        ir.VectorType.get([2], ir.IntegerType.get_signless(32)),
+        "llvm.amdgcn.raw.ptr.buffer.load.v2i32",
+        [
+            rsrc,
+            fx.Int32(voff_bytes).ir_value(),
+            fx.Int32(0).ir_value(),
+            fx.Int32(aux).ir_value(),
+        ],
+        [],
+        [],
+    )
+    return fx.Vector(res, shape=2, dtype=fx.Int32)
+
+
 def _raw_store_v4i32(ptr, voff_bytes, vec4, aux=0):
     rsrc = fx.rocdl.get_buffer_rsrc(ptr)
     vo = fx.Int32(voff_bytes).ir_value()
