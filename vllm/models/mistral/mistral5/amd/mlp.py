@@ -10,6 +10,7 @@ from torch import nn
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.models.mistral.mistral5.amd.mxfp8_relu2_gfx950 import fused_up
 
 
 def clamped_relu2(x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
@@ -52,6 +53,9 @@ class ClampedReLU2FeedForward(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
+        # MXFP8 W1 can emit the W2 input directly: ReLU2 and its quantization.
+        if (fused := fused_up(self, hidden_states)) is not None:
+            return self.w2(fused)[0]
         x, _ = self.w1(hidden_states)
         x, _ = self.w2(clamped_relu2(x, self.clamp_scale))
         return x
