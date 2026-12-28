@@ -14,11 +14,17 @@ from transformers import PreTrainedConfig
 from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.config.quantization import QuantSpec
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_padding_size,
+    lm_head_quant_config,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
+    DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
     VocabParallelEmbedding,
 )
@@ -34,7 +40,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral5.amd import mtp_exact_rdna
+from vllm.models.mistral.mistral5.amd import draft_vocab_gfx1201, mtp_exact_rdna
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.model import (
     _map_mistral5_layer_subname,
@@ -369,6 +375,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
     has_own_embed_tokens = False
     has_own_lm_head = False
+    quantizes_own_lm_head = False
 
     packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
         "qkv_proj": ["wq", "wk", "wv"],
@@ -432,15 +439,43 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         else:
             self._draft_embeds = None
 
-        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+        # On gfx1201 at TP2, a quantized draft head keeps only the rows of the
+        # proposal vocabulary (see draft_vocab_gfx1201); it is loaded from the
+        # checkpoint's lm_head instead of copied from the target.
+        self.draft_vocab_ids: torch.Tensor | None = None
+        quantization = speculative_config.draft_lm_head_quantization
+        head_size = draft_hf_config.vocab_size
+        if (
+            quantization is not None
+            and current_platform.is_rocm()
+            and vllm_config.parallel_config.tensor_parallel_size == 2
+            and not vllm_config.lora_config
+            and not draft_hf_config.tie_word_embeddings
+        ):
+            from vllm.platforms.rocm import on_gfx1201
+
+            if on_gfx1201():
+                ids = draft_vocab_gfx1201.load_draft_vocab(
+                    draft_vocab_gfx1201.VOCAB_PATH, draft_hf_config.vocab_size
+                )
+                self.draft_vocab_ids = ids.to(current_platform.device_type)
+                head_size = ids.numel()
+                self.has_own_lm_head = self.quantizes_own_lm_head = True
+        # Otherwise an unquantized placeholder that `load_eagle_model` replaces
+        # with the target lm_head or its quantized copy.
         self.lm_head = ParallelLMHead(
-            draft_hf_config.vocab_size,
+            head_size,
             draft_hf_config.hidden_size,
-            quant_config=None,
+            padding_size=lm_head_padding_size(2)
+            if self.draft_vocab_ids is not None
+            else DEFAULT_VOCAB_PADDING_SIZE,
+            quant_config=None
+            if self.draft_vocab_ids is None
+            else lm_head_quant_config(cast(QuantSpec, quantization)),
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(
-            draft_hf_config.vocab_size,
+            head_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
 
@@ -480,10 +515,17 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if logits is None or self.draft_vocab_ids is None:
+            return logits
+        return draft_vocab_gfx1201.expand_draft_logits(
+            logits, self.draft_vocab_ids, self.config.vocab_size
+        )
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
-        return name.startswith("mtp_")
+        return name.startswith("mtp_") or (
+            self.draft_vocab_ids is not None and name == "output.weight"
+        )
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -503,17 +545,36 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         mtp_weights = (
             (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
         )
+        if self.draft_vocab_ids is not None:
+            mtp_weights = self._draft_head_rows(mtp_weights)
         latent_shortcut = bool(getattr(self.config, "latent_moe_shortcut", False))
         prepared = prepare_mistral5_weights(
             self,
             self.packed_modules_mapping,
             mtp_weights,
-            lambda raw_name: map_mistral5_mtp_weight_name(
-                raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
+            lambda raw_name: (
+                "lm_head.weight"
+                if raw_name == "output.weight"
+                else map_mistral5_mtp_weight_name(
+                    raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
+                )
             ),
         )
         loader = AutoWeightsLoader(self)
         with check_packed_expert_load(self):
             loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
-        # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
+        # embed_tokens, and lm_head unless loaded here, are shared from the
+        # target by `load_eagle_model`.
         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+
+    def _draft_head_rows(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Pass the proposal vocabulary's lm_head rows as the draft head."""
+        assert self.draft_vocab_ids is not None
+        for name, w in weights:
+            if name == "output.weight":
+                rows = self.draft_vocab_ids.to(w.device)
+                yield name, w.index_select(0, rows)
+            else:
+                yield name, w

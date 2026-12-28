@@ -1606,6 +1606,8 @@ package_data = {
         "py.typed",
         "libs/*.so*",
         "model_executor/layers/fused_moe/configs/*.json",
+        # The gfx1201 MTP draft head's proposal vocabulary.
+        "models/mistral/mistral5/amd/draft_vocab_gfx1201.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
         # file-finder is inactive when building from a .git-less tree
         # (e.g. tarball/sdist builds), which silently drops them from

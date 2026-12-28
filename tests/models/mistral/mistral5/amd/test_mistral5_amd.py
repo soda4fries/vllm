@@ -450,3 +450,25 @@ def test_rdna_draft_exact_activation_matches_native():
     torch.manual_seed(0)
     x = torch.randn(48, 4096, device="cuda", dtype=torch.bfloat16) * 20
     assert torch.equal(clamped_relu2_exact(x, 16.0), clamped_relu2(x, 16.0))
+
+
+def test_gfx1201_draft_vocab_loads_and_expands(tmp_path):
+    """The shipped proposal vocabulary splits equally across TP2, other files
+    are rejected, and expanded logits keep token IDs with -inf elsewhere."""
+    from vllm.models.mistral.mistral5.amd import draft_vocab_gfx1201 as vocab
+
+    ids = vocab.load_draft_vocab(vocab.VOCAB_PATH, 262144)
+    assert ids.numel() == 65536
+    assert ids[32767] < 131072 <= ids[32768]
+    other = tmp_path / "vocab.json"
+    other.write_text("[0, 1]")
+    with pytest.raises(ValueError):
+        vocab.load_draft_vocab(other, 262144)
+
+    logits = torch.randn(3, ids.numel())
+    full = vocab.expand_draft_logits(logits, ids, 262144)
+    assert torch.equal(full[:, ids], logits)
+    assert torch.equal(full.argmax(-1), ids[logits.argmax(-1)])
+    mask = torch.ones(262144, dtype=torch.bool)
+    mask[ids] = False
+    assert torch.isneginf(full[:, mask]).all()
