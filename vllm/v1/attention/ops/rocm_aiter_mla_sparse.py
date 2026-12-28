@@ -1118,6 +1118,17 @@ def rocm_fp8_mqa_logits(
 
     k_fp8, scale = kv
 
+    if _ON_GFX1151 and find_spec("flydsl") is not None:
+        from vllm.v1.attention.ops.flydsl_kernels.rdna_fp8_mqa_prefill import (
+            flydsl_fp8_mqa_prefill_logits_gfx1151,
+        )
+
+        logits = flydsl_fp8_mqa_prefill_logits_gfx1151(
+            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke
+        )
+        if logits is not None:
+            return logits
+
     if _ON_GFX942 and rocm_aiter_ops.is_enabled():
         from aiter.ops.flydsl import flydsl_fp8_mqa_logits
 

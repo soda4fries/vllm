@@ -284,3 +284,75 @@ def test_stable_prefill_topk_prefers_lowest_index_on_ties():
     keys = logits * width - torch.arange(width, device="cuda")
     expected = keys.topk(k, dim=-1).indices
     assert torch.equal(first.sort(-1).values, expected.int().sort(-1).values)
+
+
+def _gfx1151_fp8_logits():
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fp8_mqa_prefill import (
+        flydsl_fp8_mqa_prefill_logits_gfx1151,
+    )
+
+    return flydsl_fp8_mqa_prefill_logits_gfx1151
+
+
+@pytest.mark.parametrize(("m", "n"), [(17, 4097), (96, 8192), (8, 100001)])
+def test_gfx1151_fp8_indexer_prefill_logits(m: int, n: int):
+    """FlyDSL prefill logits against the torch reference, through the op."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+
+    flydsl_logits = _gfx1151_fp8_logits()
+    torch.manual_seed(2026)
+    q = torch.randn(m, 6, 128, device="cuda").to(torch.float8_e4m3fn)[:, :4]
+    k = torch.randn(n, 192, device="cuda").to(q.dtype)[:, :128]
+    scale = torch.rand(n, 1, device="cuda")
+    weights = torch.randn(m, 8, device="cuda")[:, ::2]
+    lo = torch.arange(m, device="cuda", dtype=torch.int32)
+    hi = lo + n - m + 1
+    hi[0] = 0
+    args = q, (k, scale), weights, lo, hi
+    logits = flydsl_logits(*args)
+    assert logits is not None
+    expected = rocm_aiter_mla_sparse.fp8_mqa_logits_torch(*args)
+    torch.testing.assert_close(logits, expected, rtol=1e-5, atol=1e-4)
+    actual = rocm_aiter_mla_sparse.rocm_fp8_mqa_logits(*args)
+    assert torch.equal(actual.view(torch.int32), logits.view(torch.int32))
+    # Keys with a non-unit inner stride stay on the existing path.
+    assert flydsl_logits(q, (k.T.contiguous().T, scale), weights, lo, hi) is None
+
+
+def test_gfx1151_fp8_indexer_prefill_logits_wide_replay():
+    """64-bit base offsets, and a graph replay with new keys and bounds."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+
+    flydsl_logits = _gfx1151_fp8_logits()
+    torch.manual_seed(43)
+    m, n = 32, 4096
+    offset = (1 << 32) + 128
+    sizes = [m * 4 * 128, n * 128, m * n * 4]
+    arena = torch.empty(offset + sum(sizes), device="cuda", dtype=torch.uint8)
+    q_bytes, k_bytes, out_bytes = arena[offset:].split(sizes)
+    q = q_bytes.view(torch.float8_e4m3fn).view(m, 4, 128)
+    k = k_bytes.view(q.dtype).view(n, 128)
+    out = out_bytes.view(torch.float32).view(m, n)
+    q.copy_(torch.randn(q.shape, device="cuda"))
+    k.zero_()
+    scale = torch.rand(n, device="cuda")
+    w = torch.randn(m, 4, device="cuda")
+    lo = torch.zeros(m, device="cuda", dtype=torch.int32)
+    hi = lo + 2048
+    args = q, (k, scale), w, lo, hi
+    assert flydsl_logits(*args, out=out) is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_logits(*args, out=out)
+    for end in (2047, 2049, n):
+        k.copy_(torch.randn(k.shape, device="cuda"))
+        hi.fill_(end)
+        out.fill_(float("nan"))
+        graph.replay()
+        expected = rocm_aiter_mla_sparse.fp8_mqa_logits_torch(*args)
+        torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-4)
