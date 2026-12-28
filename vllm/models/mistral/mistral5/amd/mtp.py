@@ -175,6 +175,13 @@ class Mistral5MTPDecoderLayer(nn.Module):
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
         shortcut_in = residual if self.has_shortcut else None
+        routed_in = local = None
+        if isinstance(self.mlp, MistralLatentMoE) and self.mlp.overlap:
+            # The shortcut reads the pre-attention residual, so it can start
+            # before attention.
+            assert self.mlp.shortcut_norm is not None
+            routed_in = self.mlp.shortcut_norm(residual)
+            local = self.mlp.fork(routed_in)
         attn_out = self.self_attn(normed_attn)
         if shortcut_in is None:
             normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
@@ -187,12 +194,12 @@ class Mistral5MTPDecoderLayer(nn.Module):
             )
 
         if isinstance(self.mlp, MistralLatentMoE):
-            if self.has_shortcut:
+            if routed_in is None and self.has_shortcut:
                 assert shortcut_in is not None and self.mlp.shortcut_norm is not None
                 routed_in = self.mlp.shortcut_norm(shortcut_in)
-            else:
+            elif routed_in is None:
                 routed_in = normed_ffn
-            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in, local)
             ffn_out = routed_out + shared_out
         else:
             ffn_out = self.mlp(normed_ffn)
