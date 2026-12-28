@@ -472,3 +472,15 @@ def test_gfx1201_draft_vocab_loads_and_expands(tmp_path):
     mask = torch.ones(262144, dtype=torch.bool)
     mask[ids] = False
     assert torch.isneginf(full[:, mask]).all()
+
+
+@pytest.mark.parametrize(("depth", "widest"), [(1, 16), (3, 4)])
+def test_gfx1151_warmup_drain_covers_verify_widths(depth: int, widest: int):
+    from vllm.models.mistral.mistral5.amd.warmup_gfx1151 import _drain_steps
+
+    steps = _drain_steps(depth)
+    assert len(steps[0]) == widest and steps[-1] == [False]
+    for n in range(1, widest + 1):
+        assert [True] * n in steps and [False] * n in steps
+        if depth == 1 and n > 1:
+            assert [True] * (n - 1) + [False] in steps
