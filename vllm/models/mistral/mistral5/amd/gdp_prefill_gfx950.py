@@ -2695,7 +2695,7 @@ def gdp_prefill_gfx950(
     grid_x = (nh + 7) // 8 * 8 * (_NV + _HELPERS * helpers)
     with tp1_prefill_fork_gfx950.beside_scan():
         _run_compiled(
-            _build_stage_b(H, helpers),
+            _build_stage_b(H, fragment, helpers),
             mixed_qkv,
             conv_state,
             ws,
