@@ -3510,3 +3510,69 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+def _rdna_stable_topk():
+    if not current_platform.is_rocm():
+        pytest.skip("This test requires ROCm")
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
+    if not (on_gfx1151() or on_gfx1201()):
+        pytest.skip("Requires gfx1151 or gfx1201")
+    pytest.importorskip("flydsl")
+    from vllm.v1.attention.ops.flydsl_kernels import rdna_stable_topk
+
+    return rdna_stable_topk
+
+
+@pytest.mark.parametrize("layout", ["prefill", "decode", "per_token"])
+def test_rdna_stable_topk_ties_and_lengths(layout: str) -> None:
+    """Ties across the cutoff must favor earlier keys in sequence-local order."""
+    ops = _rdna_stable_topk()
+    k = 2048
+    logits = torch.zeros(4, 4100, device="cuda", dtype=torch.float32)
+    lengths = torch.tensor([7, 8, 4095, 4096], device="cuda", dtype=torch.int32)
+    start = torch.arange(4, dtype=torch.int32, device="cuda")
+    if layout != "prefill":
+        start.zero_()
+    logits.scatter_(1, (start + lengths - 1).long()[:, None], 1.0)
+    out = torch.empty(4, k, device="cuda", dtype=torch.int32)
+    args = (out, 4, logits.stride(0), 1, k)
+    if layout == "prefill":
+        ops.top_k_per_row_prefill(logits, start, start + lengths, *args)
+    else:
+        seq = lengths[1::2].contiguous() if layout == "decode" else lengths.view(2, 2)
+        ops.top_k_per_row_decode(logits, 2, seq, *args)
+
+    expected = torch.arange(k, dtype=torch.int32).repeat(4, 1)
+    expected[0, 7:] = -1
+    expected[1, 8:] = -1
+    expected[2, -1] = 4094
+    expected[3, -1] = 4095
+    assert torch.equal(out.cpu(), expected)
+
+
+@pytest.mark.parametrize("data", ["distinct", "few_values"])
+def test_rdna_stable_topk_matches_reference(data: str) -> None:
+    """Same keys as a stable descending sort, emitted in ascending order."""
+    ops = _rdna_stable_topk()
+    k, rows, width = 2048, 64, 70000
+    generator = torch.Generator().manual_seed(0)
+    if data == "distinct":
+        logits = torch.randperm(rows * width, generator=generator).float()
+    else:
+        logits = torch.randint(0, 64, (rows * width,), generator=generator).float()
+    logits = logits.view(rows, width).cuda()
+    starts = torch.randint(0, 1000, (rows,), generator=generator, dtype=torch.int32)
+    lengths = torch.randint(1, width - 1000, (rows,), generator=generator)
+    ends = (starts + lengths).int()
+    out = torch.empty(rows, k, device="cuda", dtype=torch.int32)
+    ops.top_k_per_row_prefill(
+        logits, starts.cuda(), ends.cuda(), out, rows, width, 1, k
+    )
+    for r in range(rows):
+        row = logits[r, starts[r] : ends[r]].cpu()
+        keys = torch.sort(-row, stable=True).indices[:k].sort().values.int()
+        expected = torch.full((k,), -1, dtype=torch.int32)
+        expected[: keys.numel()] = keys
+        assert torch.equal(out[r].cpu(), expected), r
