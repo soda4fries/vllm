@@ -7,11 +7,15 @@ a side stream before attention and `join` waits for them before the latent
 norm. Small steps fork at once. TP2 prefill forks late instead: the routed
 experts start once the shared experts' GEMMs are enqueued and run beside their
 all-reduce, which leaves CUs free for them. TP2 decode also runs the shared
-experts on the side stream, beside the routed all-reduce.
+experts on the side stream, beside the routed all-reduce. TP1 prefill pairs
+the routed experts with the layer's mixer: a GDP mixer starts them once its
+projections are queued, and beside sparse MQA they start at the fork in a
+workspace lane of their own.
 
 Every path computes the same values in the same order as the serial one.
 """
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,13 +35,17 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
+from vllm.v1.worker.workspace import current_workspace_manager, use_workspace_lane
 
 if TYPE_CHECKING:
     from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
 
 # Largest steps that fork at once, beside wide-residual attention and beside
-# the MTP layer's attention.
+# the MTP layer's attention. At TP1 the wide-residual layers fork larger steps,
+# up to a full verify batch with one speculative token.
 WIDE_ROWS = 32
+WIDE_ROWS_TP1 = 64
+WIDE_ROWS_TP1_MTP1 = 128
 DRAFT_ROWS = 4
 # Shared experts on the side stream at TP2 (one MTP verify step).
 SHARED_ROWS = 4
@@ -67,6 +75,18 @@ def tp2_eligible(vllm_config: VllmConfig, config) -> bool:
     )
 
 
+def max_fork_rows(vllm_config: VllmConfig, uses_wide_residual: bool) -> int:
+    """Largest step that forks at once."""
+    if not uses_wide_residual:
+        return DRAFT_ROWS
+    if vllm_config.parallel_config.world_size_across_dp != 1:
+        return WIDE_ROWS
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.num_speculative_tokens == 1:
+        return WIDE_ROWS_TP1_MTP1
+    return WIDE_ROWS_TP1
+
+
 def _layer(name: LayerNameType) -> "MistralLatentMoE":
     return get_forward_context().no_compile_layers[_resolve_layer_name(name)]
 
@@ -89,12 +109,60 @@ def _use_late_fork(moe: "MistralLatentMoE", rows: int) -> bool:
     )
 
 
+def _use_mixer_fork(moe: "MistralLatentMoE", rows: int) -> bool:
+    # Eager prefill only: a GDP mixer starts the experts from its own op.
+    return (
+        moe.mixer_overlap
+        and LATE_ROWS[0] <= rows <= LATE_ROWS[1]
+        and not BreakableCUDAGraphCapture.is_active()
+        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+    )
+
+
+# TP1 prefill experts waiting for their mixer: (shortcut, routed buffer).
+_pending: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+_side_lane: int | None = None
+
+
+def side_lane() -> int:
+    """The workspace lane of routed experts that run beside sparse MQA."""
+    global _side_lane
+    if _side_lane is None:
+        _side_lane = current_workspace_manager().add_lane()
+    return _side_lane
+
+
+def start_paired_experts(name: str | None) -> None:
+    """Start the routed experts parked for MoE layer `name`, if any.
+
+    A GDP mixer calls this from its op, after its projections.
+    """
+    if name is None or (entry := _pending.pop(name, None)) is None:
+        return
+    moe = _layer(name)
+    shortcut, local = entry
+    lane = nullcontext() if moe.side_lane is None else use_workspace_lane(moe.side_lane)
+    moe.start.record()
+    with torch.cuda.stream(moe.side), lane:
+        moe.start.wait()
+        local.copy_(moe.local_route(shortcut, shortcut))
+        moe.done.record()
+    shortcut.record_stream(moe.side)
+    local.record_stream(moe.side)
+
+
 def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Tensor:
     moe = _layer(name)
     rows = shortcut.shape[0]
     if _use_late_fork(moe, rows):
         # The join fills this buffer after the shared reduction is enqueued.
         return shortcut.new_empty((rows, latent))
+    if _use_mixer_fork(moe, rows):
+        local = shortcut.new_empty((rows, latent))
+        _pending[moe.name] = (shortcut, local)
+        if moe.side_lane is not None:
+            start_paired_experts(moe.name)
+        return local
     if not _use_side_stream(rows, moe.overlap_max_rows):
         return moe.local_route(shortcut, shortcut)
     # The join keeps the input live until the side stream finishes.
@@ -133,6 +201,9 @@ def _join_inplace(
             moe.done.record()
         shortcut.record_stream(moe.side)
         local.record_stream(moe.side)
+    elif _use_mixer_fork(moe, rows):
+        # A no-op unless the mixer did not start them.
+        start_paired_experts(moe.name)
     elif not _use_side_stream(rows, moe.overlap_max_rows):
         return
     moe.done.wait()

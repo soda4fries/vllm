@@ -7,7 +7,6 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
@@ -31,12 +30,11 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.mistral.mistral5.amd import use_exact_bf16_gemms
+from vllm.models.mistral.mistral5.amd.moe_overlap_gfx950 import start_paired_experts
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
 )
-from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_offsets
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
@@ -219,33 +217,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         # AITER's gated RMSNorm fusion discovers this global head count
         # through GatedDeltaNetAttention layers in the static forward context.
         self.num_v_heads = config.linear_num_value_heads
+        # The MoE layer whose routed experts this mixer starts, if any.
+        self.paired_moe: str | None = None
         self.local_k_heads = num_key_heads // self.tp_size
         self.local_v_heads = self.num_v_heads // self.tp_size
-        # Prefill-only batches with this head geometry run the FlyDSL kernel.
-        self.gfx950_prefill = None
-        if (
-            self.local_k_heads == self.local_v_heads
-            and self.local_v_heads in (12, 24)
-            and (self.head_k_dim, self.head_v_dim) == (128, 64)
-            and (self.num_householder, self.conv_kernel_size) == (3, 4)
-            and FLA_CHUNK_SIZE == 64
-            and not envs.VLLM_BATCH_INVARIANT
-        ):
-            from vllm.models.mistral.mistral5.amd import gdp_prefill_gfx950
-
-            self.gfx950_prefill = gdp_prefill_gfx950
-        # Decode batches with this head geometry run the gfx950 decode step.
-        self.gfx950_decode = None
-        if (
-            self.local_k_heads == self.local_v_heads
-            and (self.head_k_dim, self.head_v_dim) == (128, 64)
-            and self.num_householder == 3
-            and self.decay_lower_bound is None
-            and not envs.VLLM_BATCH_INVARIANT
-        ):
-            from vllm.models.mistral.mistral5.amd import gdp_decode_gfx950
-
-            self.gfx950_decode = gdp_decode_gfx950
 
         self.q_dim = num_key_heads * self.head_k_dim
         self.k_dim = self.q_dim * self.num_householder
@@ -274,8 +249,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             quant_config=None,
             prefix=f"{prefix}.o_proj",
         )
-        # wqkv_gate and w_decay_beta are unquantized by construction.
-        self.exact_bf16_projections = use_exact_bf16_gemms(vllm_config, self.o_proj)
         self.conv1d = MergedColumnParallelLinear(
             self.conv_kernel_size, qkv_dims, bias=False, prefix=f"{prefix}.conv1d"
         )
@@ -390,31 +363,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         *,
         convolve: bool = True,
     ) -> torch.Tensor:
-        tokens = mixed_qkv.shape[0]
-        # Verify windows of several sequences run the gfx950 window kernels.
-        windows = (
-            self.gfx950_decode is not None
-            and accepted is not None
-            and slots.size(0) > 1
-            and 0 < tokens <= self.gfx950_decode.MAX_DECODE_TOKENS
-        )
-        if windows and convolve:
-            assert self.gfx950_decode is not None and accepted is not None
-            output, conv = self.gfx950_decode.convolve_windows(
-                mixed_qkv,
-                *self._conv_state_and_weight(),
-                gate_logits,
-                self.A_log,
-                self.dt_bias,
-                self.kv_cache[1],
-                slots,
-                starts,
-                accepted,
-            )
-            if output is not None:
-                return output
-            if conv is not None:
-                mixed_qkv, convolve = conv, False
         if convolve:
             conv_state, conv_weight = self._conv_state_and_weight()
             mixed_qkv = causal_conv1d_update(
@@ -428,24 +376,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 max_query_len=slots.size(1),
                 out=torch.empty_like(mixed_qkv),
             )
-        if (
-            self.gfx950_decode is not None
-            and 0 < tokens <= self.gfx950_decode.MAX_DECODE_TOKENS
-            and (accepted is not None or slots.shape == (tokens, 1))
-        ):
-            output = mixed_qkv.new_empty(tokens, self.local_v_heads, self.head_v_dim)
-            self.gfx950_decode.gdp_step(
-                mixed_qkv,
-                gate_logits,
-                self.A_log,
-                self.dt_bias,
-                self.kv_cache[1],
-                slots,
-                output,
-                starts,
-                accepted,
-            )
-            return output
         q, k, v = self._split_qkv(mixed_qkv)
         g, beta = self._gates(gate_logits)
         return gated_delta_net_decode(
@@ -474,17 +404,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         conv_state, conv_weight = self._conv_state_and_weight()
         num_decodes = metadata.num_decode_tokens
-        if (
-            self.gfx950_prefill is not None
-            and not num_decodes
-            and self.gfx950_prefill.gdp_prefill_gfx950_supported(
-                mixed_qkv, conv_weight, conv_state, self.kv_cache[1], output
-            )
-        ):
-            self._prefill_gfx950(
-                metadata, mixed_qkv, gate_logits, output, conv_state, conv_weight
-            )
-            return
         separate_conv = metadata.convolve_decodes_separately
         first_conv = num_decodes if separate_conv else 0
         mixed_conv = causal_conv1d_fn(
@@ -538,49 +457,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output[num_decodes:prefill_end] = result
         ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)
         output[prefill_end:].zero_()
-
-    def _prefill_gfx950(
-        self,
-        metadata: GDNAttentionMetadata,
-        mixed_qkv: torch.Tensor,
-        gate_logits: torch.Tensor,
-        output: torch.Tensor,
-        conv_state: torch.Tensor,
-        conv_weight: torch.Tensor,
-    ) -> None:
-        """Prefill-only batch: conv1d and the chunked GDP in two FlyDSL kernels."""
-        prefill_slots = metadata.prefill_state_indices
-        prefill_starts = metadata.prefill_query_start_loc
-        has_state = metadata.prefill_has_initial_state
-        assert prefill_slots is not None and prefill_starts is not None
-        assert has_state is not None
-        assert metadata.non_spec_query_lens_cpu is not None
-        # Trailing zero-length graph padding owns no state pool slot.
-        if prefill_slots.size(0) != metadata.num_prefills:
-            prefill_slots = prefill_slots[: metadata.num_prefills]
-            prefill_starts = prefill_starts[: metadata.num_prefills + 1]
-            has_state = has_state[: metadata.num_prefills]
-        step_starts, chunk_indices = _prefill_chunks(
-            prefill_starts, self.num_householder, metadata.non_spec_query_lens_cpu
-        )
-        end = metadata.num_prefill_tokens
-        g, beta = self._gates(gate_logits[:end])
-        assert self.gfx950_prefill is not None
-        self.gfx950_prefill.gdp_prefill_gfx950(
-            mixed_qkv[:end],
-            conv_weight,
-            conv_state,
-            g,
-            beta,
-            self.kv_cache[1],
-            prefill_slots,
-            has_state,
-            output[:end],
-            step_starts,
-            chunk_indices,
-            prepare_chunk_offsets(step_starts, FLA_CHUNK_SIZE),
-        )
-        output[end:].zero_()
 
     def _forward_core(
         self, mixed_qkv: torch.Tensor, gate_logits: torch.Tensor, output: torch.Tensor
@@ -639,19 +515,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         qkv_gate_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         del positions
-        if qkv_gate_input is None and self.exact_bf16_projections:
-            qkv_gate, gate_logits = torch.ops.vllm.mistral5_exact_bf16_gdp_projections(
-                hidden_states, self.wqkv_gate.weight, self.w_decay_beta.weight
-            )
-        else:
-            if qkv_gate_input is None:
-                qkv_gate_input = hidden_states
-            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
-            gate_logits, _ = self.w_decay_beta(hidden_states)
+        if qkv_gate_input is None:
+            qkv_gate_input = hidden_states
+        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
         output_dim = self.output_dim // self.tp_size
         mixed_qkv, gate = qkv_gate.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, output_dim], dim=-1
         )
+        gate_logits, _ = self.w_decay_beta(hidden_states)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
         torch.ops.vllm.mistral5_amd_gdp_attention(
             mixed_qkv,
@@ -671,6 +542,8 @@ def mistral5_amd_gdp_attention(
     layer_name: LayerNameType,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    # The projections are queued: routed experts paired with this mixer may start.
+    start_paired_experts(layer.paired_moe)
     layer._forward_core(mixed_qkv, gate_logits, output)
 
 

@@ -281,3 +281,30 @@ def test_profile_reservation_covers_microbatches_per_lane(monkeypatch):
                     assert torch.all(buffer == 17)
                 with pytest.raises(AssertionError, match="Workspace is locked"):
                     manager.get_simultaneous(((capacity + 1,), torch.uint8))
+
+
+def test_added_lane_keeps_existing_slots(monkeypatch) -> None:
+    active_ubatch = [0]
+    monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: active_ubatch[0])
+    manager = workspace.WorkspaceManager(
+        torch.device("cpu"), num_ubatches=2, num_lanes=1
+    )
+    buffers = []
+    for ubatch_id in range(2):
+        active_ubatch[0] = ubatch_id
+        (buffer,) = manager.get_simultaneous(((16,), torch.uint8))
+        buffers.append(buffer.data_ptr())
+
+    assert manager.add_lane() == 1
+    assert manager.num_lanes == 2
+    for ubatch_id in range(2):
+        active_ubatch[0] = ubatch_id
+        (buffer,) = manager.get_simultaneous(((8,), torch.uint8))
+        assert buffer.data_ptr() == buffers[ubatch_id]
+        with workspace.use_workspace_lane(1):
+            (side,) = manager.get_simultaneous(((8,), torch.uint8))
+        assert side.data_ptr() not in buffers
+
+    manager.lock()
+    with pytest.raises(RuntimeError):
+        manager.add_lane()

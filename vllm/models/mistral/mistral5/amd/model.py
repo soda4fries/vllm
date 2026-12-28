@@ -299,6 +299,8 @@ class Mistral5DecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=True,
             )
+        if isinstance(self.mlp, MistralLatentMoE):
+            self.mlp.pair_with_mixer(self.self_attn, gdp=spec.is_linear_attention)
 
     def forward(
         self, positions: torch.Tensor, residual_streams: torch.Tensor

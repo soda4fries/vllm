@@ -129,6 +129,35 @@ class WorkspaceManager:
         """Check if workspace is locked."""
         return self._locked
 
+    @property
+    def num_lanes(self) -> int:
+        return self._num_lanes
+
+    def add_lane(self) -> int:
+        """Add an execution lane to every ubatch and return its index.
+
+        For layers that run work on a side stream, at model construction.
+        Existing slots keep their workspaces and resources.
+        """
+        if self._locked:
+            raise RuntimeError("Cannot add a workspace lane while locked.")
+        lanes = self._num_lanes + 1
+
+        def grow(slots: list, empty: Callable[[], object]) -> list:
+            return [
+                slots[ubatch * self._num_lanes + lane]
+                if lane < self._num_lanes
+                else empty()
+                for ubatch in range(self._num_ubatches)
+                for lane in range(lanes)
+            ]
+
+        self._current_workspaces = grow(self._current_workspaces, lambda: None)
+        self._persistent_resources = grow(self._persistent_resources, dict)
+        self._retained = grow(self._retained, lambda: None)
+        self._num_lanes = lanes
+        return lanes - 1
+
     def _get_workspace_id(self) -> int:
         lane = _workspace_lane.get()
         if lane >= self._num_lanes:

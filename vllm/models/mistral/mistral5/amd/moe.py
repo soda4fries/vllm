@@ -114,6 +114,7 @@ class MistralLatentMoE(nn.Module):
         num_experts = config.n_routed_experts
         clamp_scale = config.activation_tanh_clamp_scale
         self.latent_size = latent_size
+        self.world_size = vllm_config.parallel_config.world_size_across_dp
 
         self.shortcut_wide_residual = (
             WideResidualReadout(config.num_residual_streams)
@@ -207,14 +208,17 @@ class MistralLatentMoE(nn.Module):
         self.overlap = overlap and self.experts.moe_config.skip_final_all_reduce
         self.tp2_shared = self.overlap and uses_wide_residual and tp2
         self.prefill_overlap = self.tp2_shared
+        # Set by the decoder layer for TP1 prefill, see pair_with_mixer.
+        self.mixer_overlap = False
+        self.side_lane: int | None = None
         if self.overlap:
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
             if prefix in layers:
                 raise ValueError(f"Duplicate layer name: {prefix}")
             layers[prefix] = self
-            self.overlap_max_rows = (
-                overlap_ops.WIDE_ROWS if uses_wide_residual else overlap_ops.DRAFT_ROWS
+            self.overlap_max_rows = overlap_ops.max_fork_rows(
+                vllm_config, uses_wide_residual
             )
             self.side = aux_stream()
             self.start, self.done = torch.cuda.Event(), torch.cuda.Event()
@@ -228,6 +232,21 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results and not self.tp2_shared,
         )
+
+    def pair_with_mixer(self, mixer: nn.Module, gdp: bool) -> None:
+        """Overlap the routed experts of long TP1 prefills with `mixer`.
+
+        A GDP mixer starts them after its projections. Beside sparse MQA they
+        start at the fork, in a workspace lane of their own, so that they do
+        not share scratch memory with the indexer.
+        """
+        if not self.overlap or self.world_size != 1:
+            return
+        self.mixer_overlap = True
+        if gdp:
+            mixer.paired_moe = self.name
+        else:
+            self.side_lane = overlap_ops.side_lane()
 
     def local_route(
         self,
