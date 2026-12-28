@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral 5's routed latent shortcut and shared MLP for ROCm."""
 
+from collections.abc import Callable
 from functools import partial
 from typing import Literal
 
@@ -11,11 +12,18 @@ from transformers import PreTrainedConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
+from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
+    CustomRoutingRouter,
+)
 from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (
     sigmoid_bias_flat_topk,
 )
@@ -92,6 +100,47 @@ def sigmoid_bias_routing(
         weights = weights.masked_fill(is_padding[:, None], 0.0)
         ids = ids.masked_fill(is_padding[:, None], -1)
     return weights.contiguous(), ids.contiguous()
+
+
+def _tp2_route(
+    hidden_states: torch.Tensor,
+    gate_input: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    *,
+    gate: GateLinear,
+    route: Callable,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gate and route half of the batch on each of two TP ranks.
+
+    `gate_input` arrives in the router-logits slot of the MoE op, where the
+    row count is concrete. Each rank gates and routes its half of the rows,
+    and an all-gather of the bitcast weights and ids gives both ranks the
+    full routing. Smaller batches, and batches past the gate's single-kernel
+    range, run the gate on every rank.
+    """
+    rows = gate_input.shape[0]
+    if not (512 <= rows <= 4096 and gate_input.dtype == torch.bfloat16):
+        logits, _ = gate(gate_input)
+        return route(hidden_states, logits, topk, renormalize)
+
+    count = (rows + 1) // 2
+    start = get_tensor_model_parallel_rank() * count
+    shard = slice(start, start + count)
+    mask = get_moe_padding_mask(rows)
+    logits, _ = gate(gate_input[shard])
+    weights, ids = route(
+        hidden_states[shard],
+        logits,
+        topk,
+        renormalize,
+        is_padding=None if mask is None else mask[shard],
+    )
+    packed = torch.cat((weights.view(torch.int32), ids), dim=1)
+    if packed.shape[0] < count:
+        packed = torch.nn.functional.pad(packed, (0, 0, 0, 1))
+    full = tensor_model_parallel_all_gather(packed, dim=0)[:rows]
+    return full[:, :topk].contiguous().view(torch.float32), full[:, topk:].contiguous()
 
 
 class MistralLatentMoE(nn.Module):
@@ -217,6 +266,21 @@ class MistralLatentMoE(nn.Module):
         self.merge_reductions = (
             self.merge_reductions and self.experts.moe_config.skip_final_all_reduce
         )
+        # With merged reductions, the two ranks split the gate and routing of
+        # NemoChonk-Nano prefill batches (see _tp2_route).
+        self.tp2_router = (
+            self.merge_reductions
+            and custom_router is not None
+            and (hidden_size, num_experts, config.num_experts_per_tok)
+            == (3072, 512, 10)
+            and parallel.prefill_context_parallel_size == 1
+            and not self.experts.routed_experts.quant_method.is_monolithic
+            and isinstance(self.experts.router, CustomRoutingRouter)
+        )
+        if self.tp2_router:
+            self.experts.router.custom_routing_function = partial(
+                _tp2_route, gate=self.gate, route=custom_router
+            )
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
@@ -232,7 +296,11 @@ class MistralLatentMoE(nn.Module):
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        router_logits, _ = self.gate(router_input)
+        if self.tp2_router:
+            # _tp2_route applies the gate inside the MoE op.
+            router_logits = router_input
+        else:
+            router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed = self.experts(routed_input, router_logits)
         shared = self.shared_experts(ffn_input)
