@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed MXFP4 experts with MXFP8 activations.
 
-gfx950 runs `tl.dot_scaled` on its microscaling MFMA. On gfx1151 Triton lowers
-it to a BF16 WMMA dot on the upcast operands.
+gfx950 runs `tl.dot_scaled` on its microscaling MFMA. On gfx1151 and gfx1201
+Triton lowers it to a BF16 WMMA dot on the upcast operands.
 """
 
 import torch
@@ -240,9 +240,9 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
     def _supports_current_device() -> bool:
         if not current_platform.is_rocm():
             return False
-        from vllm.platforms.rocm import on_gfx950, on_gfx1151
+        from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201
 
-        return on_gfx950() or on_gfx1151()
+        return on_gfx950() or on_gfx1151() or on_gfx1201()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

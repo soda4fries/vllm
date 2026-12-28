@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Numerics and HIP graph coverage for the NemoChonk gfx950/gfx1151 sparse path."""
+"""Numerics and HIP graph coverage for the NemoChonk ROCm sparse path."""
 
 import pytest
 import torch
@@ -30,10 +30,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 def require_supported_arch():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950, on_gfx1151
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201
 
-    if not (on_gfx950() or on_gfx1151()):
-        pytest.skip("requires gfx950 or gfx1151")
+    if not (on_gfx950() or on_gfx1151() or on_gfx1201()):
+        pytest.skip("requires gfx950, gfx1151 or gfx1201")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:

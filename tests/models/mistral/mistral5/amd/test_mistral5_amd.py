@@ -29,12 +29,14 @@ def _mock_rocm_arch(monkeypatch, arch: str) -> None:
         sys.modules,
         "vllm.platforms.rocm",
         SimpleNamespace(
-            on_gfx950=lambda: arch == "gfx950", on_gfx1151=lambda: arch == "gfx1151"
+            on_gfx950=lambda: arch == "gfx950",
+            on_gfx1151=lambda: arch == "gfx1151",
+            on_gfx1201=lambda: arch == "gfx1201",
         ),
     )
 
 
-@pytest.fixture(params=["gfx950", "gfx1151"])
+@pytest.fixture(params=["gfx950", "gfx1151", "gfx1201"])
 def rocm_mistral5_config(monkeypatch, request):
     _mock_rocm_arch(monkeypatch, request.param)
     return SimpleNamespace(
@@ -61,7 +63,7 @@ def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_mistral5_c
 
 def test_amd_config_rejects_other_archs(rocm_mistral5_config, monkeypatch):
     _mock_rocm_arch(monkeypatch, "gfx942")
-    with pytest.raises(NotImplementedError, match="gfx950 or gfx1151"):
+    with pytest.raises(NotImplementedError, match="gfx950, gfx1151 or gfx1201"):
         verify_device(rocm_mistral5_config)
 
 

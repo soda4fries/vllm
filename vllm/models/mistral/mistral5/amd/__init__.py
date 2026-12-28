@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral 5 implementation for AMD gfx950 and gfx1151."""
+"""Mistral 5 implementation for AMD gfx950, gfx1151 and gfx1201."""
 
 from typing import TYPE_CHECKING
 
@@ -9,10 +9,12 @@ if TYPE_CHECKING:
 
 
 def verify_device(vllm_config: "VllmConfig") -> None:
-    from vllm.platforms.rocm import on_gfx950, on_gfx1151
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201
 
-    if not (on_gfx950() or on_gfx1151()):
-        raise NotImplementedError("Mistral 5 on ROCm requires gfx950 or gfx1151.")
+    if not (on_gfx950() or on_gfx1151() or on_gfx1201()):
+        raise NotImplementedError(
+            "Mistral 5 on ROCm requires gfx950, gfx1151 or gfx1201."
+        )
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size > 1:
         # Shared DSA indices live in a stage-local buffer.
