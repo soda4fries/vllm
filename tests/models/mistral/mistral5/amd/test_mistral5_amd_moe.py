@@ -367,3 +367,80 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
         tp_actual.append(actual)
         tp_expected.append(expected)
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 5, 17, 48, 49])
+def test_gfx1151_decode_experts_match_reference(workspace_init, tokens):
+    """NemoChonk-Nano's TP1 shape: BF16-activation decode up to 48 tokens,
+    the MXFP8 Triton experts above."""
+    if not current_platform.is_device_capability((11, 5)):
+        pytest.skip("requires gfx1151")
+    from tests.kernels.moe.modular_kernel_tools.common import (
+        WeightTensors,
+        reference_mxfp4_mxfp8_moe,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_experts_gfx1151 import (
+        Gfx1151DecodeMxfp4Experts,
+    )
+
+    torch.manual_seed(0)
+    device = "cuda"
+    e, h, i, topk, clamp = 512, 768, 4096, 10, 16.0
+    moe = replace(
+        _clamped_moe_config(hidden=h, intermediate=i),
+        num_experts=e,
+        num_local_experts=e,
+        num_logical_experts=e,
+        experts_per_token=topk,
+    )
+    method = MistralMxfp4Mxfp8MoEMethod(moe)
+    backend, experts = method.mxfp4_backend, method.experts_cls
+    assert experts is Gfx1151DecodeMxfp4Experts
+    w1 = torch.randint(0, 256, (e, i, h // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(0, 256, (e, h, i // 2), dtype=torch.uint8, device=device)
+    s1 = torch.randint(119, 124, (e, i, h // 32), dtype=torch.uint8, device=device)
+    s2 = torch.randint(119, 124, (e, h, i // 32), dtype=torch.uint8, device=device)
+    kernel = make_mxfp4_moe_kernel(
+        make_mxfp4_moe_quant_config(backend, s1, s2), moe, experts, backend
+    )
+    layer = SimpleNamespace(w2_weight=w2, w2_weight_scale=s2)
+    kernel.fused_experts.process_weights_after_loading(layer)
+
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16)
+    # Repeated experts exercise grouped routes; -1 marks a padded route.
+    ids = torch.randint(0, 64, (tokens, topk), device=device, dtype=torch.int32)
+    ids[0, -1] = -1
+    weights = torch.rand(tokens, topk, device=device).masked_fill(ids < 0, 0.0)
+    actual = kernel.apply(
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        activation=moe.activation,
+        global_num_experts=e,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    if tokens > 48:
+        expected = reference_mxfp4_mxfp8_moe(
+            x, WeightTensors(w1, w2, s1, s2), ids, weights, clamp
+        )
+    else:
+        expected = torch.zeros(tokens, h, device=device, dtype=torch.float32)
+        for t in range(tokens):
+            for k in range(topk):
+                expert = int(ids[t, k])
+                if expert < 0:
+                    continue
+                up = dequantize_mxfp4_e8m0(w1[expert], s1[expert], torch.bfloat16)
+                down = dequantize_mxfp4_e8m0(w2[expert], s2[expert], torch.bfloat16)
+                act = clamped_relu2((up.float() @ x[t].float()).to(x.dtype), clamp)
+                expected[t] += weights[t, k] * (down.float() @ act.float())
+        expected = expected.to(x.dtype)
+    torch.testing.assert_close(
+        actual, expected, rtol=0.02, atol=0.01 * expected.abs().max().item()
+    )
