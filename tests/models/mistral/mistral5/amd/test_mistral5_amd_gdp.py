@@ -179,9 +179,10 @@ def test_decode_updates_padded_pool(
 
 
 @needs_rocm
+@pytest.mark.parametrize("heads", [12, 24])
 @pytest.mark.parametrize("lengths", [[1, 67, 300], [8192]])
 @torch.inference_mode()
-def test_gfx950_prefill_matches_triton(lengths: list[int]) -> None:
+def test_gfx950_prefill_matches_triton(lengths: list[int], heads: int) -> None:
     """The FlyDSL prefill must reproduce causal_conv1d_fn + FLA bit for bit."""
     from vllm.models.mistral.mistral5.amd.gdp_prefill_gfx950 import (
         gdp_prefill_gfx950,
@@ -189,7 +190,7 @@ def test_gfx950_prefill_matches_triton(lengths: list[int]) -> None:
     )
 
     torch.manual_seed(0)
-    heads, n, tokens = 24, len(lengths), sum(lengths)
+    n, tokens = len(lengths), sum(lengths)
     conv_dim = heads * 704
     starts = torch.tensor(
         [0, *itertools.accumulate(lengths)], device="cuda", dtype=torch.int32

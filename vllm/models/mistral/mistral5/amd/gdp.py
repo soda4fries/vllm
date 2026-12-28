@@ -223,7 +223,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         # Prefill-only batches with this head geometry run the FlyDSL kernel.
         self.gfx950_prefill = None
         if (
-            self.local_k_heads == self.local_v_heads == 24
+            self.local_k_heads == self.local_v_heads
+            and self.local_v_heads in (12, 24)
             and (self.head_k_dim, self.head_v_dim) == (128, 64)
             and (self.num_householder, self.conv_kernel_size) == (3, 4)
             and FLA_CHUNK_SIZE == 64
