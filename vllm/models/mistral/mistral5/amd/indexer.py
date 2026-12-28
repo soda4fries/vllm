@@ -577,8 +577,14 @@ class Mistral5Indexer(nn.Module):
             raise NotImplementedError(
                 "AMD ML5 does not support PCP or DCP with BF16 indexer keys"
             )
-        # The paged FP8 logits kernel needs a power-of-two MFMA head tile.
-        self.n_heads_padded = max(32, triton.next_power_of_2(self.n_heads))
+        from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
+        if self.n_heads == 4 and (on_gfx1151() or on_gfx1201()):
+            # The RDNA logits kernels take NemoChonk-Nano's four heads unpadded.
+            self.n_heads_padded = 4
+        else:
+            # The paged FP8 logits kernel needs a power-of-two MFMA head tile.
+            self.n_heads_padded = max(32, triton.next_power_of_2(self.n_heads))
         self.q_amax_floor = float(
             getattr(
                 config,
