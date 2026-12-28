@@ -397,8 +397,11 @@ __global__ __launch_bounds__(TNUM, 1) void add_rms_norm_kernel(
             __float22bfloat162_rn(make_float2(x[2 * p], x[2 * p + 1]));
         const __hip_bfloat162 o2 = __float22bfloat162_rn(
             make_float2(x[2 * p] * w0 * denom, x[2 * p + 1] * w1 * denom));
-        __builtin_memcpy(&res_v[p], &r2, 4);
-        __builtin_memcpy(&out_v[p], &o2, 4);
+        uint32_t r_bits, o_bits;
+        __builtin_memcpy(&r_bits, &r2, 4);
+        __builtin_memcpy(&o_bits, &o2, 4);
+        res_v[p] = r_bits;
+        out_v[p] = o_bits;
       }
       res_out[row * packs + col] = res_v;
       norm_out[row * packs + col] = out_v;
