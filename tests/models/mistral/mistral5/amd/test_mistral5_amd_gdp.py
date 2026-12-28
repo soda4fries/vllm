@@ -310,3 +310,63 @@ def test_gfx950_decode_step_matches_fla(
         window_state = pool.clone()
         assert torch.equal(run(window_state), triton_out)
         assert torch.equal(window_state, triton_state)
+
+
+@needs_rocm
+@pytest.mark.parametrize(("nseq", "steps"), [(16, 4), (64, 2)])
+@torch.inference_mode()
+def test_gfx950_window_convolution_matches_conv1d_update(nseq: int, steps: int):
+    """Both window convolution kernels give causal_conv1d_update's bits."""
+    from vllm.models.mistral.mistral5.amd import gdp_decode_gfx950 as step
+
+    torch.manual_seed(0)
+    heads, dim, tokens = 24, 16896, nseq * steps
+    qkv = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+    gates = torch.randn(tokens, heads * 4, device="cuda", dtype=torch.bfloat16)
+    a_log = 0.3 * torch.randn(heads, device="cuda")
+    dt_bias = torch.randn(heads, device="cuda")
+    weight = 0.5 * torch.randn(dim, 4, device="cuda", dtype=torch.bfloat16)
+    conv = torch.randn(
+        1 + tokens, steps + 2, dim, device="cuda", dtype=torch.bfloat16
+    ).transpose(1, 2)
+    pool = 0.05 * torch.randn(1 + tokens, heads, 64, 128, device="cuda")
+    slots = torch.arange(1, 1 + tokens, device="cuda", dtype=torch.int32)
+    slots = slots.view(nseq, steps)
+    starts = torch.arange(0, tokens + 1, steps, device="cuda", dtype=torch.int32)
+    accepted = torch.randint(1, steps + 1, (nseq,), device="cuda", dtype=torch.int32)
+
+    expected_conv = conv.clone()
+    mixed = gdp.causal_conv1d_update(
+        qkv,
+        expected_conv,
+        weight,
+        activation="silu",
+        conv_state_indices=slots[:, 0],
+        num_accepted_tokens=accepted,
+        query_start_loc=starts,
+        max_query_len=steps,
+        out=torch.empty_like(qkv),
+    )
+    expected_state = pool.clone()
+    expected = qkv.new_empty(tokens, heads, 64)
+    step.window.gdp_step_window(
+        mixed, gates, a_log, dt_bias, expected_state, slots, expected, starts, accepted
+    )
+
+    fused_conv, fused_state = conv.clone(), pool.clone()
+    out, _ = step.convolve_windows(
+        qkv, fused_conv, weight, gates, a_log, dt_bias, fused_state, slots, starts,
+        accepted,
+    )  # fmt: skip
+    assert out is not None
+    assert torch.equal(out, expected)
+    assert torch.equal(fused_state, expected_state)
+    assert torch.equal(fused_conv, expected_conv)
+
+    alone_conv = conv.clone()
+    alone = torch.empty_like(qkv)
+    args = (qkv, alone_conv, weight, slots, starts, accepted, alone)
+    assert step.window_conv.supported(*args)
+    step.window_conv.run(*args)
+    assert torch.equal(alone, mixed)
+    assert torch.equal(alone_conv, expected_conv)

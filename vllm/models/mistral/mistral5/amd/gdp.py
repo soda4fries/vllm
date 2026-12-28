@@ -387,6 +387,31 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         *,
         convolve: bool = True,
     ) -> torch.Tensor:
+        tokens = mixed_qkv.shape[0]
+        # Verify windows of several sequences run the gfx950 window kernels.
+        windows = (
+            self.gfx950_decode is not None
+            and accepted is not None
+            and slots.size(0) > 1
+            and 0 < tokens <= self.gfx950_decode.MAX_DECODE_TOKENS
+        )
+        if windows and convolve:
+            assert self.gfx950_decode is not None and accepted is not None
+            output, conv = self.gfx950_decode.convolve_windows(
+                mixed_qkv,
+                *self._conv_state_and_weight(),
+                gate_logits,
+                self.A_log,
+                self.dt_bias,
+                self.kv_cache[1],
+                slots,
+                starts,
+                accepted,
+            )
+            if output is not None:
+                return output
+            if conv is not None:
+                mixed_qkv, convolve = conv, False
         if convolve:
             conv_state, conv_weight = self._conv_state_and_weight()
             mixed_qkv = causal_conv1d_update(
@@ -400,7 +425,6 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 max_query_len=slots.size(1),
                 out=torch.empty_like(mixed_qkv),
             )
-        tokens = mixed_qkv.shape[0]
         if (
             self.gfx950_decode is not None
             and 0 < tokens <= self.gfx950_decode.MAX_DECODE_TOKENS

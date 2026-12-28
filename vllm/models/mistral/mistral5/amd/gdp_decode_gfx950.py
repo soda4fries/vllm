@@ -8,12 +8,16 @@ L2-normalized keys, a state snapshot per token and the scaled query readout.
 It reads the raw decay and update-strength logits, so the gates, the
 Householder expansion and the recurrence run in one launch. Speculative
 windows of up to four tokens run the FlyDSL kernel of `gdp_decode_window_gfx950`,
-which gives the same bits.
+which gives the same bits. Verify windows of several sequences also run the
+convolution on gfx950: `conv_window` fuses it into the window kernel and
+`window_conv` runs it alone when that kernel does not apply.
 """
 
 import torch
 
+from vllm.models.mistral.mistral5.amd import gdp_conv_window_gfx950 as conv_window
 from vllm.models.mistral.mistral5.amd import gdp_decode_window_gfx950 as window
+from vllm.models.mistral.mistral5.amd import gdp_window_conv_gfx950 as window_conv
 from vllm.third_party.flash_linear_attention.ops.op import exp
 from vllm.triton_utils import tl, tldevice, triton
 
@@ -147,3 +151,44 @@ def gdp_step(
         bv,
         num_warps=1,
     )
+
+
+def convolve_windows(
+    qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    gates: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    starts: torch.Tensor,
+    accepted: torch.Tensor,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Convolve verify windows and, where the fused kernel applies, run them.
+
+    Returns the GDP readout [T, H, 64] if the fused kernel ran, else the
+    convolved `qkv` if the convolution kernel ran, else neither.
+    """
+    out = qkv.new_empty(qkv.shape[0], a_log.numel(), 64)
+    args = (gates, state, slots, starts, accepted, out)
+    if conv_window.supported(qkv, conv_state, conv_weight, *args):
+        conv_window.run(
+            qkv,
+            conv_state,
+            conv_weight,
+            gates,
+            a_log,
+            dt_bias,
+            state,
+            slots,
+            out,
+            starts,
+            accepted,
+        )
+        return out, None
+    conv = torch.empty_like(qkv)
+    args = (qkv, conv_state, conv_weight, slots, starts, accepted, conv)
+    if window_conv.supported(*args):
+        return None, window_conv.run(*args)
+    return None, None
