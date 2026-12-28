@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.mistral.mistral5.amd import verify_device
+from vllm.models.mistral.mistral5.amd import mtp_serving_mode, verify_device
 from vllm.models.mistral.mistral5.amd.model import map_mistral5_weight_name
 from vllm.models.mistral.mistral5.amd.mtp import (
     Mistral5MTP,
@@ -601,3 +601,87 @@ def test_deferred_wide_write_matches_fp32_streams(extra, quant):
     assert len(read) == len(second)
     for actual, expected in zip(read, second):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    ("world", "tp", "spec_tokens", "cache", "expected"),
+    [
+        (1, 1, 3, "fp8_ds_mla", "tp1"),
+        (1, 1, 1, "fp8_ds_mla", "tp1"),
+        (2, 2, 3, "bfloat16", "tp2"),
+        (2, 2, 3, "fp8_ds_mla", None),
+        (2, 2, 1, "bfloat16", None),
+        (4, 4, 3, "bfloat16", None),
+    ],
+)
+def test_mtp_serving_mode_covers_measured_configs(
+    world, tp, spec_tokens, cache, expected
+):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="mtp"),
+        parallel_config=SimpleNamespace(
+            world_size_across_dp=world, tensor_parallel_size=tp
+        ),
+        num_scheduled_spec_tokens=spec_tokens,
+        cache_config=SimpleNamespace(cache_dtype=cache),
+    )
+    assert mtp_serving_mode(config) == expected
+    config.speculative_config = None
+    assert mtp_serving_mode(config) is None
+
+
+def test_gfx950_serving_warmup_batches():
+    from vllm.model_executor.warmup import mistral5_gfx950_warmup as warmup
+
+    mtp3 = warmup.tp1_batches(max_num_reqs=128, spec_tokens=3)
+    assert [n for n, _, _ in mtp3] == list(range(1, 17))
+    assert mtp3[0] == (1, 513, 8192) and mtp3[15] == (16, 8192, 8)
+    mtp1 = warmup.tp1_batches(max_num_reqs=128, spec_tokens=1)
+    assert [n for n, _, _ in mtp1] == list(range(1, 65))
+    assert mtp1[16] == (17, 12288, 8)
+    assert len(warmup.tp1_batches(max_num_reqs=4, spec_tokens=1)) == 3
+    tp2 = warmup.tp2_batches()
+    assert all(n == 0 and context == 0 for n, _, context in tp2[5:])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="warmup synchronizes on the accelerator",
+)
+@pytest.mark.parametrize(("num_decodes", "context"), [(0, 0), (2, 40), (3, 8)])
+def test_gfx950_serving_warmup_mixed_step(num_decodes, context):
+    """Each decode request has its own prompt, blocks and full verify window."""
+    from tests.v1.worker.test_gpu_warmup_blocks import (
+        NUM_SPEC_STEPS,
+        _assert_covers_lookahead,
+        _attention_group,
+        _make_runner,
+        _StepRecorder,
+    )
+    from vllm.model_executor.warmup import mistral5_gfx950_warmup as warmup
+
+    recorder = _StepRecorder()
+    outputs = []
+
+    def execute_model(scheduler_output) -> None:
+        outputs.append(scheduler_output)
+        recorder.execute_model(scheduler_output)
+
+    worker = SimpleNamespace(
+        model_runner=_make_runner([_attention_group()], NUM_SPEC_STEPS),
+        execute_model=execute_model,
+        sample_tokens=recorder.sample_tokens,
+    )
+    assert warmup._mixed_step(worker, "_test", num_decodes, 100, context)
+
+    mixed = outputs[-2]
+    if num_decodes:
+        assert outputs[0].total_num_scheduled_tokens == context * num_decodes
+    decode_ids = mixed.scheduled_cached_reqs.req_ids
+    assert len(set(decode_ids)) == num_decodes
+    for req_id in decode_ids:
+        assert mixed.num_scheduled_tokens[req_id] == NUM_SPEC_STEPS + 1
+        assert mixed.scheduled_spec_decode_tokens[req_id] == [0] * NUM_SPEC_STEPS
+    assert mixed.total_num_scheduled_tokens == 100 + num_decodes * (NUM_SPEC_STEPS + 1)
+    assert outputs[-1].finished_req_ids == set(mixed.num_scheduled_tokens)
+    _assert_covers_lookahead(recorder.steps, NUM_SPEC_STEPS)

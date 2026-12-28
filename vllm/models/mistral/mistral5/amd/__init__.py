@@ -75,3 +75,23 @@ def use_exact_bf16_gemms(vllm_config: "VllmConfig", *layers: "LinearBase") -> bo
         assert type(layer.quant_method) is UnquantizedLinearMethod
         layer.quant_method = ExactBF16LinearMethod()
     return True
+
+
+def mtp_serving_mode(vllm_config: "VllmConfig") -> str | None:
+    """The measured MTP serving configuration, "tp1" or "tp2", else None.
+
+    "tp2" is two tensor-parallel ranks with three MTP tokens and a BF16 cache.
+    """
+    spec = vllm_config.speculative_config
+    if spec is None or spec.method != "mtp":
+        return None
+    parallel = vllm_config.parallel_config
+    if parallel.world_size_across_dp == 1:
+        return "tp1"
+    if (
+        parallel.world_size_across_dp == parallel.tensor_parallel_size == 2
+        and vllm_config.num_scheduled_spec_tokens == 3
+        and vllm_config.cache_config.cache_dtype == "bfloat16"
+    ):
+        return "tp2"
+    return None

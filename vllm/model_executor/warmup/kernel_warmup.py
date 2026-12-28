@@ -391,6 +391,15 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             from vllm.models.deepseek_v41.amd import akr_warmup
 
             akr_warmup.prefill_warmup(worker)
+        if (
+            enable_jit_warmup
+            and "vllm.models.mistral.mistral5.amd.model" in sys.modules
+        ):
+            from vllm.model_executor.warmup.mistral5_gfx950_warmup import (
+                mistral5_gfx950_warmup,
+            )
+
+            mistral5_gfx950_warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
