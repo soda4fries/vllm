@@ -1022,7 +1022,7 @@ if __name__ == "__main__":
     test_custom_quick_allreduce_variable_input(tp_size=4, pipeline_parallel_size=1)
 
 
-def _rdna_tp2_replay(rank: int, rendezvous: str):
+def _rdna_tp2_replay(rank: int, rendezvous: str, push: bool):
     from vllm.distributed.device_communicators.rdna_tp2_all_reduce import (
         RdnaTP2AllReduce,
     )
@@ -1030,8 +1030,9 @@ def _rdna_tp2_replay(rank: int, rendezvous: str):
     torch.accelerator.set_device_index(rank)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     with torch.cuda.stream(torch.cuda.Stream()):
-        ar = RdnaTP2AllReduce(dist.group.WORLD, torch.device("cuda", rank))
+        ar = RdnaTP2AllReduce(dist.group.WORLD, torch.device("cuda", rank), push)
         assert not ar.disabled
+        assert (ar.peer_bufs is not None) == push
         try:
             x = torch.empty(262144, device="cuda", dtype=torch.bfloat16)
             assert not ar.should_quick_allreduce(x[1:9])
@@ -1064,7 +1065,8 @@ def _rdna_tp2_replay(rank: int, rendezvous: str):
             dist.destroy_process_group()
 
 
-def test_rdna_tp2_all_reduce_graph_replay(tmp_path):
+@pytest.mark.parametrize("push", [False, True])
+def test_rdna_tp2_all_reduce_graph_replay(tmp_path, push):
     """Graph-captured all-reduce, pair reduce and all-gather on two gfx1201
     GPUs read each replay's inputs and match the reference collectives."""
     if not current_platform.is_rocm() or torch.accelerator.device_count() != 2:
@@ -1073,5 +1075,7 @@ def test_rdna_tp2_all_reduce_graph_replay(tmp_path):
 
     if not on_gfx1201():
         pytest.skip("Needs gfx1201")
+    if push and not all(torch.cuda.can_device_access_peer(i, 1 - i) for i in (0, 1)):
+        pytest.skip("Push needs PCIe peer access")
     rendezvous = (tmp_path / "gloo").as_uri()
-    torch.multiprocessing.spawn(_rdna_tp2_replay, (rendezvous,), nprocs=2)
+    torch.multiprocessing.spawn(_rdna_tp2_replay, (rendezvous, push), nprocs=2)

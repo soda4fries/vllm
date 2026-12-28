@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""BF16 all-reduce and all-gather for two gfx1201 GPUs through host memory.
+"""BF16 all-reduce and all-gather for two gfx1201 GPUs.
 
-Messages of up to 512 KiB. The kernels replay in CUDA graphs and both ranks
-add in rank order, so they return the same bits.
+Each rank pushes its data into the peer's inbox: over PCIe into the peer's
+device memory when both GPUs report peer access and `push` is set, otherwise
+through a host buffer both ranks map. Messages of up to 512 KiB. The kernels
+replay in CUDA graphs and both ranks add in rank order, so they return the
+same bits.
 """
 
 import os
@@ -14,12 +17,18 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
-from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_true
+from vllm.distributed.device_communicators.custom_all_reduce import (
+    CustomAllreduce,
+    _all_ranks_true,
+    _can_p2p,
+)
 from vllm.distributed.device_communicators.quick_all_reduce import QuickAllReduce
 from vllm.platforms import current_platform
 
 MAX_BYTES = 512 * 1024
 _HOST_REGISTER_MAPPED = 2
+# ROCm IPC allocations must be page-aligned.
+_PUSH_BYTES = 2 << 20
 
 
 def _fits(*tensors: torch.Tensor) -> bool:
@@ -36,20 +45,33 @@ class RdnaTP2AllReduce(QuickAllReduce):
     """Fills the TP communicator's quick-reduce slot, which is empty on
     gfx1201, so its all-reduce dispatch picks these kernels first."""
 
-    def __init__(self, group: ProcessGroup, device: torch.device) -> None:
+    def __init__(
+        self, group: ProcessGroup, device: torch.device, push: bool = False
+    ) -> None:
         assert dist.get_world_size(group) == 2
         self.disabled = True
+        self.host: torch.Tensor | None = None
+        self.peer_bufs: list[int] | None = None
         self.rank = rank = dist.get_rank(group)
-        size = torch.ops._C_custom_ar.rdna_tp2_ar_buffer_bytes()
+        self.state = torch.zeros(4, dtype=torch.int32, device=device)
+        size = torch.ops._C_custom_ar.rdna_tp2_ar_inbox_bytes()
+        if push and _all_ranks_true(
+            group, torch.accelerator.device_count() == 2 and _can_p2p(rank, 2)
+        ):
+            assert size <= _PUSH_BYTES
+            self.peer_bufs = CustomAllreduce.create_shared_buffer(_PUSH_BYTES, group)
+            self.inbox, self.dest = self.peer_bufs[rank], self.peer_bufs[1 - rank]
+            self.disabled = False
+            return
         paths = ["", ""]
         if rank == 0:
             fd, paths[0] = tempfile.mkstemp(dir="/dev/shm", prefix="vllm-rdna-tp2-")
-            os.ftruncate(fd, size)
+            os.ftruncate(fd, 2 * size)
             os.close(fd)
         dist.all_gather_object(paths, paths[rank], group=group)
         try:
-            self.host = torch.from_file(
-                paths[0], shared=True, size=size, dtype=torch.uint8
+            host = torch.from_file(
+                paths[0], shared=True, size=2 * size, dtype=torch.uint8
             )
         finally:
             dist.barrier(group=group)
@@ -57,14 +79,16 @@ class RdnaTP2AllReduce(QuickAllReduce):
                 os.unlink(paths[0])
         self.cudart = CudaRTLibrary()
         err = self.cudart.cudaHostRegister(
-            self.host.data_ptr(), size, _HOST_REGISTER_MAPPED
+            host.data_ptr(), 2 * size, _HOST_REGISTER_MAPPED
         )
-        if not _all_ranks_true(group, err == 0 and self.host.is_pinned()):
+        if not _all_ranks_true(group, err == 0 and host.is_pinned()):
             if err == 0:
-                self.cudart.cudaHostUnregister(self.host.data_ptr())
+                self.cudart.cudaHostUnregister(host.data_ptr())
             return
-        self.shared = current_platform.get_accelerator_view_from_cpu_tensor(self.host)
-        self.state = torch.zeros(4, dtype=torch.int32, device=device)
+        self.host = host
+        self.shared = current_platform.get_accelerator_view_from_cpu_tensor(host)
+        base = self.shared.data_ptr()
+        self.inbox, self.dest = base + rank * size, base + (1 - rank) * size
         self.disabled = False
 
     def should_quick_allreduce(self, inp: torch.Tensor) -> bool:
@@ -89,7 +113,7 @@ class RdnaTP2AllReduce(QuickAllReduce):
             if rest is None:
                 out = out.view_as(inp)
         torch.ops._C_custom_ar.rdna_tp2_ar_all_reduce(
-            out, inp, rest, self.shared, self.state, self.rank
+            out, inp, rest, self.inbox, self.dest, self.state, self.rank
         )
         return out
 
@@ -122,13 +146,18 @@ class RdnaTP2AllReduce(QuickAllReduce):
                 dst[row : row + step],
                 src[row : row + step],
                 width // 16,
-                self.shared,
+                self.inbox,
+                self.dest,
                 self.state,
                 self.rank,
             )
         return out
 
     def close(self) -> None:
-        if not self.disabled:
-            self.disabled = True
+        if self.disabled:
+            return
+        self.disabled = True
+        if self.peer_bufs is not None:
+            CustomAllreduce.free_shared_buffer(self.peer_bufs, rank=self.rank)
+        elif self.host is not None:
             self.cudart.cudaHostUnregister(self.host.data_ptr())

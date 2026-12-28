@@ -1,7 +1,8 @@
-// BF16 all-reduce and all-gather for two gfx1201 GPUs through host memory.
+// BF16 all-reduce and all-gather for two gfx1201 GPUs.
 //
-// Both ranks map one host buffer that holds two inboxes, each with two
-// alternating slots so a peer cannot overwrite unread data. Every wave writes
+// Each rank owns an inbox, either in a host buffer both ranks map or in its
+// own device memory the peer opens over PCIe. An inbox has two alternating
+// slots so a peer cannot overwrite unread data. Every wave writes
 // its 512-byte stripe into the peer's inbox and publishes an epoch and a
 // checksum for it; the peer polls until the stripe matches. The epoch lives in
 // device memory and advances on the device, so the kernels replay in graphs.
@@ -178,17 +179,15 @@ struct Mailbox {
   State* state;
 };
 
-Mailbox mailbox(torch::stable::Tensor& shared, torch::stable::Tensor& state,
+Mailbox mailbox(int64_t inbox, int64_t dest, torch::stable::Tensor& state,
                 int64_t rank) {
   STD_TORCH_CHECK(rank == 0 || rank == 1, "rank must be 0 or 1, got ", rank);
-  STD_TORCH_CHECK(shared.is_cuda() && shared.numel() * shared.element_size() ==
-                                          int64_t(2 * sizeof(Inbox)),
-                  "shared buffer must hold two inboxes");
+  STD_TORCH_CHECK(inbox && dest && inbox % 16 == 0 && dest % 16 == 0,
+                  "inboxes must be 16-byte aligned");
   STD_TORCH_CHECK(state.is_cuda() && state.numel() * state.element_size() >=
                                          int64_t(sizeof(State)),
                   "state is too small");
-  auto* boxes = reinterpret_cast<Inbox*>(shared.mutable_data_ptr());
-  return {boxes + rank, boxes + 1 - rank,
+  return {reinterpret_cast<Inbox*>(inbox), reinterpret_cast<Inbox*>(dest),
           reinterpret_cast<State*>(state.mutable_data_ptr())};
 }
 
@@ -202,14 +201,12 @@ void check_vectors(const torch::stable::Tensor& t) {
 
 }  // namespace rdna_tp2_allreduce
 
-int64_t rdna_tp2_ar_buffer_bytes() {
-  return 2 * sizeof(rdna_tp2_allreduce::Inbox);
-}
+int64_t rdna_tp2_ar_inbox_bytes() { return sizeof(rdna_tp2_allreduce::Inbox); }
 
 void rdna_tp2_ar_all_reduce(torch::stable::Tensor& out,
                             const torch::stable::Tensor& inp,
                             const std::optional<torch::stable::Tensor>& rest,
-                            torch::stable::Tensor& shared,
+                            int64_t inbox, int64_t dest,
                             torch::stable::Tensor& state, int64_t rank) {
   using namespace rdna_tp2_allreduce;
   const torch::stable::Tensor& tail = rest.has_value() ? *rest : inp;
@@ -227,7 +224,7 @@ void rdna_tp2_ar_all_reduce(torch::stable::Tensor& out,
                   "out must hold the inputs end to end");
   STD_TORCH_CHECK(n > 0 && n <= kSlotVecs, "all-reduce takes 1 to ", kSlotVecs,
                   " vectors, got ", n);
-  Mailbox box = mailbox(shared, state, rank);
+  Mailbox box = mailbox(inbox, dest, state, rank);
   const torch::stable::accelerator::DeviceGuard guard(inp.get_device_index());
   launch<false>(reinterpret_cast<Vec*>(out.mutable_data_ptr()),
                 reinterpret_cast<const Vec*>(inp.const_data_ptr()),
@@ -238,7 +235,7 @@ void rdna_tp2_ar_all_reduce(torch::stable::Tensor& out,
 
 void rdna_tp2_ar_all_gather(torch::stable::Tensor& out,
                             const torch::stable::Tensor& inp, int64_t width,
-                            torch::stable::Tensor& shared,
+                            int64_t inbox, int64_t dest,
                             torch::stable::Tensor& state, int64_t rank) {
   using namespace rdna_tp2_allreduce;
   check_vectors(out);
@@ -249,7 +246,7 @@ void rdna_tp2_ar_all_gather(torch::stable::Tensor& out,
   STD_TORCH_CHECK(n > 0 && n <= kSlotVecs && width > 0 && n % width == 0,
                   "all-gather takes 1 to ", kSlotVecs,
                   " vectors in whole rows, got ", n);
-  Mailbox box = mailbox(shared, state, rank);
+  Mailbox box = mailbox(inbox, dest, state, rank);
   const torch::stable::accelerator::DeviceGuard guard(inp.get_device_index());
   launch<true>(reinterpret_cast<Vec*>(out.mutable_data_ptr()),
                reinterpret_cast<const Vec*>(inp.const_data_ptr()),
