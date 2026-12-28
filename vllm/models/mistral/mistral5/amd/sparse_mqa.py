@@ -259,6 +259,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             self.fp8_kv_cache_scale_floor = float(
                 getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0)
             )
+        elif num_heads == 8:
+            from vllm.models.mistral.mistral5.amd import (
+                sparse_mqa_bf16_prefill_gfx950 as bf16_prefill,
+            )
+
+            self.kernel = bf16_prefill.sparse_mqa_bf16_fwd
 
     def do_kv_cache_update(
         self,

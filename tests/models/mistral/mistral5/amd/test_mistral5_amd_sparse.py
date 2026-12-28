@@ -453,3 +453,38 @@ def test_token_fp8_decode_matches_hip_decode_on_subnormal_weights(gaps):
         args = (q, rows, positions, requests, table, page, page, 1 / 16, actual)
         token_decode.token_sparse_mqa_fp8_decode(*args)
         assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+
+
+@pytest.mark.parametrize("counted", [False, True])
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("tokens", [1, 300])
+def test_bf16_flydsl_prefill_matches_triton(tokens: int, heads: int, counted: bool):
+    """The FlyDSL BF16 prefill kernel must reproduce the Triton kernel bit for bit."""
+    from vllm.models.mistral.mistral5.amd.sparse_mqa_bf16_prefill_gfx950 import (
+        can_use_gfx950_bf16_prefill,
+        flydsl_sparse_mqa_bf16_prefill_fwd,
+    )
+
+    torch.manual_seed(0)
+    rows, topk = 1000, 2048
+    cache = torch.zeros((rows, 1, 512), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+    write_bf16_rows(k, torch.randn_like(k), cache.view(1, rows, -1), slots)
+    q = torch.randn((tokens, heads, 256), device="cuda", dtype=torch.bfloat16)
+    indices = torch.randint(0, rows, (tokens, 1, topk), device="cuda").int()
+    indices[..., -7:] = -1
+    counts = (
+        torch.randint(0, topk + 1, (tokens,), device="cuda", dtype=torch.int32)
+        if counted
+        else None
+    )
+    assert can_use_gfx950_bf16_prefill(q, cache, indices, counts, None, 1)
+    expected = triton_sparse_mqa_fwd(
+        q, cache, indices, 256**-0.5, topk_length=counts, num_splits=1
+    )
+    actual = flydsl_sparse_mqa_bf16_prefill_fwd(
+        q, cache, indices, 256**-0.5, topk_length=counts, num_splits=1
+    )
+    for a, e in zip(actual, expected):
+        assert torch.equal(a, e)
