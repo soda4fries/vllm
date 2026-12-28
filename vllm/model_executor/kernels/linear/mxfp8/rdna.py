@@ -6,6 +6,10 @@ Weights stay in E4M3 with E8M0 block scales. Decode-sized inputs run a FlyDSL
 GEMV that expands the weights in registers, inputs of up to 48 rows a FlyDSL
 WMMA kernel that expands them in LDS. Larger inputs expand the weights to BF16
 once per call and run a dense BF16 GEMM.
+
+Layers with at least 3072 outputs also keep a copy of the weights grouped by
+16-row panels (`panels`), which inputs of 8 to 48 rows read with contiguous
+loads.
 """
 
 import importlib.util
@@ -27,6 +31,10 @@ from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 _EXPAND_BLOCK = 1024
 _GEMV_MAX_ROWS = 16
 _WMMA_MAX_ROWS = 48
+_PANEL_MIN_ROWS = 8
+_PANEL_MIN_N = 3072
+# Wider panels keep 16-row inputs on `_panel_gemm`, whose K step is smaller.
+_PANEL_WMMA_MAX_N = 12288
 
 
 @triton.jit
@@ -51,6 +59,41 @@ def _expand_weights(W, S, Out, BLOCK: tl.constexpr):
     tl.store(Out + k, tl.reshape(w, (BLOCK,)).to(tl.bfloat16))
 
 
+@triton.jit
+def _panel_gemm(
+    X, W, S, Bias, Out, m, N: tl.constexpr, K: tl.constexpr, BK: tl.constexpr
+):
+    # One program per 16-column panel. Panel p starts at K step p % (K / BK).
+    pid = tl.program_id(0)
+    rows = tl.arange(0, 16)
+    cols = pid * 16 + rows
+    acc = tl.zeros((16, 16), tl.float32)
+    for i in range(K // BK):
+        start = ((i + pid) % (K // BK)) * BK
+        k = start + tl.arange(0, BK)
+        x = tl.load(X + rows[:, None] * K + k[None, :], rows[:, None] < m, 0)
+        base = (pid * K + start) * 16
+        q = tl.load(W + base + tl.arange(0, 16 * BK))
+        s = tl.load(S + base // 32 + tl.arange(0, BK // 2))
+        scale = tl.where(s == 0, 0x00400000, s.to(tl.int32) << 23)
+        w = tl.reshape(_e4m3_to_float(q), (BK // 2, 32))
+        w = w * tl.reshape(scale.to(tl.float32, bitcast=True), (BK // 2, 1))
+        tile = tl.reshape(w.to(tl.bfloat16), (BK // 32, 16, 32))
+        tile = tl.reshape(tl.permute(tile, 1, 0, 2), (16, BK))
+        acc = tl.dot(x, tl.trans(tile), acc)
+    if Bias is not None:
+        acc += tl.load(Bias + cols)[None, :]
+    tl.store(Out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
+
+
+def panels(data: torch.Tensor) -> torch.Tensor:
+    """Regroup row-major [N, K] weights or [N, K / 32] scales by 16-row panels."""
+    n, k = data.shape
+    blocks = k // MXFP8_BLOCK_SIZE if data.dtype == MXFP8_VALUE_DTYPE else k
+    tile = data.detach().reshape(n // 16, 16, blocks, -1)
+    return tile.transpose(1, 2).contiguous().view_as(data)
+
+
 def _expand(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """BF16 copy of an MXFP8 weight, equal to `dequant_mxfp8_to_bf16`."""
     out = torch.empty_like(weight, dtype=torch.bfloat16)
@@ -65,6 +108,8 @@ def _rdna_mxfp8_linear(
     weight: torch.Tensor,
     scales: torch.Tensor,
     bias: torch.Tensor | None,
+    panel_weight: torch.Tensor | None = None,
+    panel_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Dispatch on the token count inside the op, since the compiled graph is
     # traced with a prefill-sized input.
@@ -72,6 +117,30 @@ def _rdna_mxfp8_linear(
     m = x.numel() // k
     if m == 0:
         return x.new_empty((*x.shape[:-1], n))
+    if panel_weight is not None and _PANEL_MIN_ROWS <= m <= _WMMA_MAX_ROWS:
+        # 4096-wide K starts WMMA at nine rows.
+        wmma_min_rows = _PANEL_MIN_ROWS + (k == 4096)
+        if n < _PANEL_WMMA_MAX_N and m >= wmma_min_rows:
+            from .rdna_wmma import flydsl_mxfp8_wmma
+
+            return flydsl_mxfp8_wmma(x, panel_weight, scales, bias, panel=True)
+        if m <= _GEMV_MAX_ROWS:
+            assert panel_scale is not None
+            out = x.new_empty((*x.shape[:-1], n))
+            _panel_gemm[(n // 16,)](
+                x.contiguous(),
+                panel_weight.view(torch.uint8),
+                panel_scale,
+                bias,
+                out,
+                m,
+                n,
+                k,
+                32 if n >= _PANEL_WMMA_MAX_N else 128,
+                num_warps=1,
+                num_stages=2,
+            )
+            return out
     if m <= _GEMV_MAX_ROWS:
         from .rdna_flydsl import flydsl_mxfp8_gemv
 
@@ -95,6 +164,8 @@ def _rdna_mxfp8_linear_fake(
     weight: torch.Tensor,
     scales: torch.Tensor,
     bias: torch.Tensor | None,
+    panel_weight: torch.Tensor | None = None,
+    panel_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -145,6 +216,15 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         scales = layer.weight_scale.data[:n, : k // MXFP8_BLOCK_SIZE]
         replace_parameter(layer, "weight", layer.weight.data.contiguous())
         replace_parameter(layer, "weight_scale", scales.contiguous())
+        # Row-major weights still serve the GEMV, WMMA scales and prefill.
+        use_panels = n >= _PANEL_MIN_N and n % 16 == 0
+        for name, data in (
+            ("panel_weight", layer.weight),
+            ("panel_scale", layer.weight_scale),
+        ):
+            layer.register_buffer(
+                name, panels(data) if use_panels else None, persistent=False
+            )
 
     def apply_weights(
         self,
@@ -166,6 +246,11 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
             )
         ):
             return torch.ops.vllm.rdna_mxfp8_linear(
-                x, layer.weight, layer.weight_scale, bias
+                x,
+                layer.weight,
+                layer.weight_scale,
+                bias,
+                layer.panel_weight,
+                layer.panel_scale,
             )
         return super().apply_weights(layer, x, bias)

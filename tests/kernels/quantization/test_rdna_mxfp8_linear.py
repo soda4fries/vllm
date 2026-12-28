@@ -31,6 +31,11 @@ from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (  # noqa
 from vllm.model_executor.kernels.linear.mxfp8.rdna import (  # noqa: E402
     RdnaMxfp8LinearKernel,
     _expand,
+    _panel_gemm,
+    panels,
+)
+from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import (  # noqa: E402
+    flydsl_mxfp8_wmma,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (  # noqa: E402
     _mxfp8_e4m3_quantize_torch,
@@ -43,7 +48,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 # (N, K) covering each GEMV wave split: N <= 512, K % 4096 == 0, and the rest.
-SHAPES = [(512, 4096), (4096, 3072), (3072, 4096), (1536, 2048)]
+# N >= 3072 also covers the panel copies, N = 12288 their narrower K step.
+SHAPES = [(512, 4096), (4096, 3072), (3072, 4096), (1536, 2048), (12288, 3072)]
 
 
 def _make_layer(n: int, k: int, bias: bool) -> torch.nn.Module:
@@ -90,7 +96,7 @@ def test_rdna_mxfp8_expand_matches_dequant():
 
 @pytest.mark.parametrize("n,k", SHAPES)
 @pytest.mark.parametrize("bias", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 2, 4, 5, 8, 16, 17, 24, 25, 32, 48])
+@pytest.mark.parametrize("num_tokens", [1, 2, 4, 5, 8, 9, 16, 17, 24, 25, 32, 48])
 @torch.inference_mode()
 def test_rdna_mxfp8_flydsl_matches_reference(n, k, bias, num_tokens):
     torch.manual_seed(0)
@@ -135,3 +141,31 @@ def test_rdna_mxfp8_prefill_gemm_matches_reference(n, k, num_tokens):
     layer = _make_layer(n, k, bias=False)
     x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16)
     _assert_close_to_fp32(_run(RdnaMxfp8LinearKernel, layer, x), x, layer)
+
+
+@pytest.mark.parametrize("n,k", [(4096, 3072), (3072, 4096), (3072, 12288)])
+@pytest.mark.parametrize("bias", [False, True])
+@torch.inference_mode()
+def test_rdna_mxfp8_panel_rows_are_batch_invariant(n, k, bias):
+    """Panel WMMA keeps one K order per column for every batch size, and
+    through 16 rows it reproduces `_panel_gemm` bit for bit."""
+    torch.manual_seed(0)
+    layer = _make_layer(n, k, bias)
+    x = torch.randn(48, k, device="cuda", dtype=torch.bfloat16)
+    # One-hot rows isolate weight decoding from the reduction order.
+    x[:4].zero_()
+    for i, col in enumerate([0, 15, k // 2, k - 1]):
+        x[i, col] = 1
+    w, s, b = layer.weight, layer.weight_scale, layer.bias
+    pw, ps = panels(w), panels(s)
+    full = flydsl_mxfp8_wmma(x, pw, s, b, panel=True)
+    expected = _expand(w, s)[:, [0, 15, k // 2, k - 1]].T.float()
+    if b is not None:
+        expected += b.float()
+    assert torch.equal(full[:4], expected.bfloat16())
+    for m in range(9, 49):
+        assert torch.equal(flydsl_mxfp8_wmma(x[:m], pw, s, b, panel=True), full[:m])
+    for m in range(9, 17):
+        out = x.new_empty((m, n))
+        _panel_gemm[(n // 16,)](x[:m], pw.view(torch.uint8), ps, b, out, m, n, k, 128)
+        assert torch.equal(out, full[:m])

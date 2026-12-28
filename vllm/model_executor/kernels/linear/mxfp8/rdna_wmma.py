@@ -49,7 +49,7 @@ def _pack_bf16_pair(bf0, bf1):
     return lo | hi
 
 
-def _select_config(m: int, n: int, k: int) -> tuple[int, int, bool, int]:
+def _select_config(m: int, n: int, k: int, panel: bool) -> tuple[int, int, bool, int]:
     """Return waves, K stagger, half-tile X staging and split count.
 
     Only waves and staging depend on M, so the K order of a column is the
@@ -57,6 +57,10 @@ def _select_config(m: int, n: int, k: int) -> tuple[int, int, bool, int]:
     """
     tiles = n // 16
     steps = k // 128
+    if panel:
+        # Tile t starts at K step t % steps, as in `_panel_gemm`.
+        waves = 2 if k % 4096 == 0 or m < 24 or k == 2048 else 4
+        return waves if tiles >= steps else 1, steps, False, 1
     if tiles <= 64 and k % 512 == 0 and k >= 1024:
         return 1, min(6, steps // 4), False, 4
     if k % 4096 == 0:
@@ -75,8 +79,8 @@ def _select_config(m: int, n: int, k: int) -> tuple[int, int, bool, int]:
 
 
 @functools.cache
-def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool):
-    WAVES, STAGGER, HALF_X, SPLIT_K = _select_config(M, N, K)
+def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
+    WAVES, STAGGER, HALF_X, SPLIT_K = _select_config(M, N, K, PANEL)
     MT = (M + 15) // 16
     NTILES = N // 16
     K_PART = K // SPLIT_K
@@ -89,8 +93,9 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool):
     PAD = NTILES % GROUP != 0
 
     W_ROW_DW = 36  # 32 data dwords plus bank padding
-    W_LD_STEP = 4 * K
-    W_ST_STEP = 4 * W_ROW_DW
+    W_K_STRIDE = 16 if PANEL else 1
+    W_LD_STEP = 512 if PANEL else 4 * K
+    W_ST_STEP = 8 if PANEL else 4 * W_ROW_DW
     W_WAVE_DW = 16 * W_ROW_DW
     X_ROW_DW = 36 if HALF_X else 68  # 32+4 dwords (64 bf16) or 64+4 dwords (128 bf16)
     X_TOTAL_DW = M * X_ROW_DW
@@ -153,10 +158,15 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool):
         s_row_i32 = n * (K // 128)
         rd_lds_base = wbase_lds + cc * W_ROW_DW + half * 4
 
-        r4 = lane // 8
-        c4 = lane % 8
-        w_ld_base = (tile * 16 + r4) * K + c4 * 16
-        w_st_base = wbase_lds + r4 * W_ROW_DW + c4 * 4
+        if const_expr(PANEL):
+            # Weights are [N / 16, K / 32, 16, 32]; scales stay row-major.
+            w_ld_base = tile * 16 * K + lane * 16
+            w_st_base = wbase_lds + (lane // 2) * W_ROW_DW + (lane % 2) * 4
+        else:
+            r4 = lane // 8
+            c4 = lane % 8
+            w_ld_base = (tile * 16 + r4) * K + c4 * 16
+            w_st_base = wbase_lds + r4 * W_ROW_DW + c4 * 4
 
         if const_expr(STAGGER > 1):
             st0 = ((tile % STAGGER) * STG_STEP) % STEPS
@@ -206,7 +216,9 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool):
 
         def issue_w128(k_start):
             return [
-                _raw_load_v4i32(wp, w_ld_base + k_start, g * W_LD_STEP, _NT_LOAD_AUX)
+                _raw_load_v4i32(
+                    wp, w_ld_base + k_start * W_K_STRIDE, g * W_LD_STEP, _NT_LOAD_AUX
+                )
                 for g in range_constexpr(4)
             ]
 
@@ -417,21 +429,23 @@ def flydsl_mxfp8_wmma(
     weight: torch.Tensor,
     scales: torch.Tensor,
     bias: torch.Tensor | None,
+    panel: bool = False,
 ) -> torch.Tensor:
     """BF16 `x` [M, K] with M <= 48 times contiguous E4M3 `weight` [N, K]
     with E8M0 `scales` [N, K / 32], plus an optional contiguous BF16 `bias`.
+    With `panel`, `weight` is the `panels` copy and `scales` stay row-major.
 
     N must be a multiple of 16 and K a multiple of 1024.
     """
     n, k = weight.shape
     m = x.numel() // k
-    split_k = _select_config(m, n, k)[-1]
+    split_k = _select_config(m, n, k, panel)[-1]
     x_c = x.contiguous()
     b_arg = (bias if bias is not None else x_c).view(-1)
     stream = torch.cuda.current_stream()
     y = torch.empty((*x.shape[:-1], n), dtype=torch.bfloat16, device=x.device)
     out = y if split_k == 1 else x.new_empty((split_k, m, n), dtype=torch.float32)
-    _build_mxfp8_wmma(m, n, k, bias is not None)(
+    _build_mxfp8_wmma(m, n, k, bias is not None, panel)(
         x_c.view(-1).view(torch.int32),
         weight.view(torch.uint8).view(-1).view(torch.int32),
         scales.view(-1).view(torch.int32),
