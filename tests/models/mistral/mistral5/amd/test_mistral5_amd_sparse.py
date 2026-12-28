@@ -356,3 +356,42 @@ def test_gfx1151_fp8_indexer_prefill_logits_wide_replay():
         graph.replay()
         expected = rocm_aiter_mla_sparse.fp8_mqa_logits_torch(*args)
         torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("n", [8192, 73728, 73729, 131072])
+def test_gfx1151_fused_indexer_prefill_replay(n: int):
+    """Fused selection equals stable top-k of the full logits, also when a
+    graph replay changes which rows take the device-side fallback."""
+    flydsl_logits = _gfx1151_fp8_logits()
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fused_idxtopk_prefill import (
+        try_indexer_prefill,
+    )
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_stable_topk import (
+        top_k_per_row_prefill,
+    )
+
+    torch.manual_seed(42)
+    m = 513
+    q = torch.randn(m, 5, 128, device="cuda").to(torch.float8_e4m3fn)[:, :4]
+    k = torch.randn(n, 192, device="cuda").to(q.dtype)[:, :128]
+    scale = torch.rand(n, device="cuda")
+    weights = torch.randn(m, 8, device="cuda")[:, ::2]
+    lo = torch.arange(m, device="cuda", dtype=torch.int32)
+    hi = lo + n - m + 1
+    hi[:4] = lo[:4] + torch.tensor([0, 2047, 2048, 2049], device="cuda")
+    args = q, (k, scale), weights, lo, hi
+    out = torch.empty((m, 2052), dtype=torch.int32, device="cuda")[:, :2048]
+    ref = torch.empty_like(out)
+    assert try_indexer_prefill(*args, out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        try_indexer_prefill(*args, out)
+    for step in [3, 1]:
+        # Zero-weight rows tie across all columns, including the cutoff.
+        weights[::step].zero_()
+        out.fill_(-77)
+        graph.replay()
+        scores = flydsl_logits(*args)
+        assert scores is not None
+        top_k_per_row_prefill(scores, lo, hi, ref, m, n, 1, 2048)
+        assert torch.equal(ref, out)
