@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlyDSL MXFP8 linear for gfx1151 with wave32 BF16 WMMA and FP32 accumulation.
+"""FlyDSL MXFP8 linear for gfx1151 and gfx1201 with wave32 BF16 WMMA and FP32
+accumulation.
 
 Each wave owns 16 output columns. It stages E4M3 weights and BF16 activations
 in LDS, expands the weights to BF16 and runs 16x16x16 WMMA over up to 48 rows.
@@ -15,6 +16,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 
+from vllm.platforms.rocm import on_gfx1201
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .rdna_flydsl import (
@@ -28,10 +30,25 @@ from .rdna_flydsl import (
 )
 
 _SIGN_HI16 = 0x80008000 - (1 << 32)
+_GFX12 = on_gfx1201()
+
+
+def _cvt_f32_fp8(word_i32, byte_sel: int):
+    """One E4M3FN byte of `word_i32` as FP32 with gfx12 `v_cvt_f32_fp8`."""
+    return fx.Float32(
+        llvm.call_intrinsic(
+            fx.Float32.ir_type,
+            "llvm.amdgcn.cvt.f32.fp8",
+            [fx.Int32(word_i32).ir_value(), fx.Int32(byte_sel).ir_value()],
+            [],
+            [],
+        )
+    )
 
 
 def _wmma_bf16(a, b, c):
-    ty = ir.VectorType.get([16], ir.IntegerType.get_signless(16))
+    # ROCDL selects the gfx12 overload for 8-element wave32 operands.
+    ty = ir.VectorType.get([8 if _GFX12 else 16], ir.IntegerType.get_signless(16))
     out = ir.VectorType.get([8], fx.Float32.ir_type)
     left = llvm.bitcast(ty, a.ir_value())
     right = llvm.bitcast(ty, b.ir_value())
@@ -61,6 +78,21 @@ def _select_config(m: int, n: int, k: int, panel: bool) -> tuple[int, int, bool,
         # Tile t starts at K step t % steps, as in `_panel_gemm`.
         waves = 2 if k % 4096 == 0 or m < 24 or k == 2048 else 4
         return waves if tiles >= steps else 1, steps, False, 1
+    if _GFX12:
+        # Split K so narrow projections fill the GPU. The stagger and split
+        # count are fixed per shape.
+        if (n, k) == (512, 3072):
+            return 1, 2, m > 24, 12
+        if (n, k) == (2048, 3072):
+            return 2 if m > 24 else 1, 8, False, 3
+        if (n, k) == (2560, 3072):
+            return 1, 12, m > 24, 2
+        if (n, k) == (3072, 2048):
+            return 1, 16, False, 1
+        if (n, k) == (6144, 3072):
+            return 2 if m <= 16 else 4, 8, False, 1
+        assert (n, k) == (3072, 6144)
+        return 2, 12, False, 2
     if tiles <= 64 and k % 512 == 0 and k >= 1024:
         return 1, min(6, steps // 4), False, 4
     if k % 4096 == 0:
@@ -78,6 +110,12 @@ def _select_config(m: int, n: int, k: int, panel: bool) -> tuple[int, int, bool,
     return waves, stagger, False, 1
 
 
+# Tensor-parallel projections that gfx1201 runs, as (N, K).
+GFX1201_SHAPES = frozenset(
+    [(512, 3072), (2048, 3072), (2560, 3072), (3072, 2048), (6144, 3072), (3072, 6144)]
+)
+
+
 @functools.cache
 def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
     WAVES, STAGGER, HALF_X, SPLIT_K = _select_config(M, N, K, PANEL)
@@ -92,7 +130,7 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
     GRID = ((NTILES + GROUP - 1) // GROUP) * GROUP // WAVES
     PAD = NTILES % GROUP != 0
 
-    W_ROW_DW = 36  # 32 data dwords plus bank padding
+    W_ROW_DW = 34 if _GFX12 else 36  # 32 data dwords plus bank padding
     W_K_STRIDE = 16 if PANEL else 1
     W_LD_STEP = 512 if PANEL else 4 * K
     W_ST_STEP = 8 if PANEL else 4 * W_ROW_DW
@@ -156,7 +194,7 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
             (xbase_lds + ((mt * 16 + cc) % M) * X_ROW_DW) for mt in range_constexpr(MT)
         ]
         s_row_i32 = n * (K // 128)
-        rd_lds_base = wbase_lds + cc * W_ROW_DW + half * 4
+        rd_lds_base = wbase_lds + cc * W_ROW_DW + half * (2 if _GFX12 else 4)
 
         if const_expr(PANEL):
             # Weights are [N / 16, K / 32, 16, 32]; scales stay row-major.
@@ -182,7 +220,7 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
 
         def load_x_to_lds(k_col):
             k_bytes = k_col * 2
-            if const_expr(HALF_X):
+            if const_expr(HALF_X and not _GFX12):
                 for it in range(X_LD_ITERS):
                     cid = it * THREADS + tid
                     xr = cid // X_CHUNKS_PER_ROW
@@ -228,8 +266,10 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
 
         def load_x_a(mt, x_blk, k16_sub):
             off = x_lds_rows[mt] + x_blk * 16 + k16_sub * 8
+            if const_expr(_GFX12):
+                off = off + half * 4
             return fx.Vector.from_elements(
-                [smem[off + i] for i in range_constexpr(8)], fx.Int32
+                [smem[off + i] for i in range_constexpr(4 if _GFX12 else 8)], fx.Int32
             )
 
         def decode_blks(blk_base, n_blks, s_word):
@@ -239,8 +279,10 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
                 lds_off = rd_lds_base + blk * 8
                 w4_0 = smem[lds_off]
                 w4_1 = smem[lds_off + 1]
-                w4_2 = smem[lds_off + 2]
-                w4_3 = smem[lds_off + 3]
+                # On gfx12 each lane owns 8 bytes from each K16 step.
+                second = 4 if const_expr(_GFX12) else 2
+                w4_2 = smem[lds_off + second]
+                w4_3 = smem[lds_off + second + 1]
                 w4 = [w4_0, w4_1, w4_2, w4_3]
 
                 m0 = (w4_0 & 0x7F7F7F7F) + 0x01010101
@@ -265,40 +307,59 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
                         raw8[wi * 2] = _pack_bf16_pair(bf0, bf1)
                         raw8[wi * 2 + 1] = _pack_bf16_pair(bf2, bf3)
                 else:
-                    scale256 = ((sb + 8) << 23).bitcast(fx.Float32)
-                    for wi in range_constexpr(4):
-                        wd = w4[wi]
-                        f16_02 = ((wd & 0x007F007F) << 7) | ((wd & 0x00800080) << 8)
-                        f16_13 = ((wd & 0x7F007F00) >> 1) | (wd & _SIGN_HI16)
-                        v0 = (
-                            f16_02.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
-                            * scale256
-                        )
-                        v2 = (f16_02 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
-                            fx.Float32
-                        ) * scale256
-                        v1 = (
-                            f16_13.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
-                            * scale256
-                        )
-                        v3 = (f16_13 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
-                            fx.Float32
-                        ) * scale256
-                        raw8[wi * 2] = fx.rocdl.perm_b32(
-                            v1.bitcast(fx.Int32), v0.bitcast(fx.Int32), 0x07060302
-                        )
-                        raw8[wi * 2 + 1] = fx.rocdl.perm_b32(
-                            v3.bitcast(fx.Int32), v2.bitcast(fx.Int32), 0x07060302
-                        )
+                    if const_expr(_GFX12):
+                        scale = (sb << 23).bitcast(fx.Float32)
+                        for wi in range_constexpr(4):
+                            wd = w4[wi]
+                            v0 = _cvt_f32_fp8(wd, 0) * scale
+                            v1 = _cvt_f32_fp8(wd, 1) * scale
+                            v2 = _cvt_f32_fp8(wd, 2) * scale
+                            v3 = _cvt_f32_fp8(wd, 3) * scale
+                            raw8[wi * 2] = fx.rocdl.perm_b32(
+                                v1.bitcast(fx.Int32), v0.bitcast(fx.Int32), 0x07060302
+                            )
+                            raw8[wi * 2 + 1] = fx.rocdl.perm_b32(
+                                v3.bitcast(fx.Int32), v2.bitcast(fx.Int32), 0x07060302
+                            )
+                    else:
+                        scale256 = ((sb + 8) << 23).bitcast(fx.Float32)
+                        for wi in range_constexpr(4):
+                            wd = w4[wi]
+                            f16_02 = ((wd & 0x007F007F) << 7) | ((wd & 0x00800080) << 8)
+                            f16_13 = ((wd & 0x7F007F00) >> 1) | (wd & _SIGN_HI16)
+                            v0 = (
+                                f16_02.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
+                                * scale256
+                            )
+                            v2 = (f16_02 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
+                                fx.Float32
+                            ) * scale256
+                            v1 = (
+                                f16_13.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
+                                * scale256
+                            )
+                            v3 = (f16_13 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
+                                fx.Float32
+                            ) * scale256
+                            raw8[wi * 2] = fx.rocdl.perm_b32(
+                                v1.bitcast(fx.Int32), v0.bitcast(fx.Int32), 0x07060302
+                            )
+                            raw8[wi * 2 + 1] = fx.rocdl.perm_b32(
+                                v3.bitcast(fx.Int32), v2.bitcast(fx.Int32), 0x07060302
+                            )
 
-                # Gfx11 duplicates each K16 operand across the wave halves.
-                b0_elems = []
-                b1_elems = []
-                for t in range_constexpr(8):
-                    d = raw8[t]
-                    od = d.shuffle_xor(16, 32)
-                    b0_elems.append((half == 0).select(d, od))
-                    b1_elems.append((half == 0).select(od, d))
+                if const_expr(_GFX12):
+                    b0_elems = [raw8[t] for t in range_constexpr(4)]
+                    b1_elems = [raw8[t + 4] for t in range_constexpr(4)]
+                else:
+                    # Gfx11 duplicates each K16 operand across the wave halves.
+                    b0_elems = []
+                    b1_elems = []
+                    for t in range_constexpr(8):
+                        d = raw8[t]
+                        od = d.shuffle_xor(16, 32)
+                        b0_elems.append((half == 0).select(d, od))
+                        b1_elems.append((half == 0).select(od, d))
                 b_k0 = fx.Vector.from_elements(b0_elems, fx.Int32)
                 b_k1 = fx.Vector.from_elements(b1_elems, fx.Int32)
 
@@ -350,7 +411,10 @@ def _build_mxfp8_wmma(M: int, N: int, K: int, HAS_BIAS: bool, PANEL: bool):
 
         for mt in range_constexpr(MT):
             for j in range_constexpr(8):
-                row_out = mt * 16 + 2 * j + half
+                if const_expr(_GFX12):
+                    row_out = mt * 16 + half * 8 + j
+                else:
+                    row_out = mt * 16 + 2 * j + half
                 write = row_out < M
                 if const_expr(PAD):
                     write = write & valid

@@ -16,11 +16,12 @@ from flydsl._mlir.dialects import gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 
+from vllm.platforms.rocm import on_gfx1201
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 _SIGN_BYTES = 0x80808080 - (1 << 32)
 _HI16_MASK = 0xFFFF0000 - (1 << 32)
-_NT_LOAD_AUX = 6  # gfx11 slc | dlc
+_NT_LOAD_AUX = 1 if on_gfx1201() else 6  # gfx12 TH_LOAD_NT, gfx11 slc | dlc
 
 
 def _load_elem(ptr, off, dtype):

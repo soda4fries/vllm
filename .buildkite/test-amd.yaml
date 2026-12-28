@@ -6661,6 +6661,19 @@ steps:
   commands:
   - pytest -v -s tests/kernels/quantization/test_rdna_mxfp8_linear.py
 
+- label: ":amd: (R9700) MXFP8 Linear Kernels"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/model_executor/kernels/linear/mxfp8/
+  - tests/kernels/quantization/test_rdna_mxfp8_linear.py
+  commands:
+  - pytest -v -s tests/kernels/quantization/test_rdna_mxfp8_linear.py
+
 - label: ":amd: (R9700) Attention Kernels"
   timeout_in_minutes: 60
   mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
