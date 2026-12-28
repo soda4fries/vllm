@@ -656,3 +656,37 @@ def test_route_glue_matches_router_and_down_gemms(rows):
     logits, latent = _project(x, packed, gate, split, down)
     assert torch.equal(logits, rocm_bf16x3_router_gemm_dispatch_impl(x, gate, split))
     assert torch.equal(latent, rocm_unquantized_gemm_impl(x, down))
+
+
+@pytest.mark.parametrize("route_up", [False, True])
+def test_route_up_fork_returns_projected_update(monkeypatch, route_up):
+    """With `route_up` the fork yields the up-projected update and the forward
+    returns it after the join; otherwise the forward norms and projects."""
+    from types import SimpleNamespace
+
+    from vllm.models.mistral.mistral5.amd import moe as moe_mod
+    from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
+
+    latent = torch.randn(4, 8)
+    up = torch.nn.Linear(8, 12, bias=False)
+    stub = SimpleNamespace(
+        route_up=route_up,
+        norm_in_route=True,
+        overlap=True,
+        tp2_shared=False,
+        local_route=lambda *args: latent,
+        routed_expert_up_proj=lambda x: (up(x), None),
+        routed_expert_norm=lambda x: 2 * x,
+        shared_experts=lambda x: x,
+    )
+    stub.branch = lambda x: MistralLatentMoE.branch(stub, x)
+    local = stub.branch(torch.randn(4, 12))
+    assert local.shape == ((4, 12) if route_up else (4, 8))
+
+    joins = []
+    monkeypatch.setattr(moe_mod.overlap_ops, "join", lambda *a: joins.append(a))
+    monkeypatch.setattr(moe_mod, "tensor_model_parallel_all_reduce", lambda x: x)
+    shared_in = torch.randn(4, 12)
+    routed, shared = MistralLatentMoE.forward(stub, shared_in, None, None, local)
+    assert len(joins) == 1 and shared is shared_in
+    torch.testing.assert_close(routed, up(latent))

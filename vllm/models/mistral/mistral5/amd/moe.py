@@ -220,6 +220,17 @@ class MistralLatentMoE(nn.Module):
         self.norm_in_route = (
             self.overlap and self.world_size == 1 and latent_size == 768
         )
+        # With three MTP tokens the TP1 side stream also runs the up projection,
+        # so the main stream joins on the model-width routed update.
+        spec = vllm_config.speculative_config
+        self.route_up = (
+            self.norm_in_route
+            and hidden_size == 3072
+            and spec is not None
+            and spec.method == "mtp"
+            and spec.num_speculative_tokens == 3
+        )
+        self.fork_size = hidden_size if self.route_up else latent_size
         if self.overlap:
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
@@ -287,6 +298,13 @@ class MistralLatentMoE(nn.Module):
             routed = self.experts(routed_input, router_logits)
         return routed if taken[0] else norm(routed)
 
+    def branch(self, shortcut: torch.Tensor) -> torch.Tensor:
+        """What `fork` computes: the routed latent, or with `route_up` the update."""
+        routed = self.local_route(shortcut, shortcut, self.norm_in_route)
+        if self.route_up:
+            routed, _ = self.routed_expert_up_proj(routed)
+        return routed
+
     def fork(self, shortcut: torch.Tensor) -> torch.Tensor:
         """Start the routed experts on `shortcut`; pass the result as `local`."""
         return overlap_ops.fork(self, shortcut)
@@ -308,6 +326,9 @@ class MistralLatentMoE(nn.Module):
         else:
             shared = self.shared_experts(ffn_input)
             overlap_ops.join(self, local, shared, router_input)
+            if self.route_up:
+                # TP1: the routed all-reduce is the identity.
+                return local, shared
             routed = local
         if self.overlap:
             routed = tensor_model_parallel_all_reduce(routed)
