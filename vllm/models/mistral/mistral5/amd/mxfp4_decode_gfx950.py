@@ -39,6 +39,9 @@ from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
     _lds_ptr,
     compile_sum_top10,
 )
+from vllm.models.mistral.mistral5.amd.mxfp4_sum_norm_gfx950 import (
+    sum_top10_rms_norm,
+)
 
 # Scale rows per block of 16 routes, followed by the tables of `mxfp4_w2_skip_gfx950`.
 PACK_ROWS = 16 + 96
@@ -1040,11 +1043,13 @@ def fused_mxfp4_experts_decode(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     w2_rows: torch.Tensor | None = None,
+    norm: tuple[torch.Tensor, float] | None = None,
 ) -> None:
     """Run one TP shard of at most 160 tokens on preshuffled weights.
 
     For two tokens or more, `w2_rows` (`mxfp4_w2_skip_gfx950.w2_to_rows`) serves W2
     and the rows that meet zero activations are skipped. The result is the same bits.
+    With `norm` (weight, eps) the route sum is RMS-normalized in the same launch.
     """
     M = x.shape[0]
     INTER = w1_sh.shape[1]
@@ -1108,4 +1113,7 @@ def fused_mxfp4_experts_decode(
             *(t.data_ptr() for t in (blk_expert, blk_count, blk_routes, total_blks)),
             topk_weights.data_ptr(), down.data_ptr(), routes, M, max_blks, gy, st,
         )  # fmt: skip
+    if norm is not None:
+        sum_top10_rms_norm(down, topk_ids, *norm, output)
+        return
     compile_sum_top10()(down.data_ptr(), topk_ids.data_ptr(), output.data_ptr(), M, st)

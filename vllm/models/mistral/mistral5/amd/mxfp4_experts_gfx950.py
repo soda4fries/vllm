@@ -17,6 +17,7 @@ from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
     fused_mxfp4_experts_prefill,
     preshuffle_expert_weights,
 )
+from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import route_norm
 from vllm.models.mistral.mistral5.amd.mxfp4_w2_skip_gfx950 import w2_to_rows
 
 # Larger batches run the prefill kernels.
@@ -88,7 +89,11 @@ class MistralFlydslMxfp4Experts(RocmTritonMxfp4Mxfp8Experts):
         args = (output, hidden_states, w1, s1, w2, s2, topk_ids, topk_weights)
         tokens = hidden_states.shape[0]
         if tokens <= MAX_DECODE_TOKENS:
-            fused_mxfp4_experts_decode(*args, w2_rows=self.w2_rows)
+            norm = None
+            if (pending := route_norm.get()) is not None:
+                weight, eps, taken = pending
+                norm, taken[0] = (weight, eps), True
+            fused_mxfp4_experts_decode(*args, w2_rows=self.w2_rows, norm=norm)
         elif tokens <= MAX_FRAGMENT_TOKENS:
             fused_mxfp4_experts_fragment(*args)
         else:

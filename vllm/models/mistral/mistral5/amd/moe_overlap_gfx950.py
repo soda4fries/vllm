@@ -145,7 +145,7 @@ def start_paired_experts(name: str | None) -> None:
     moe.start.record()
     with torch.cuda.stream(moe.side), lane:
         moe.start.wait()
-        local.copy_(moe.local_route(shortcut, shortcut))
+        local.copy_(moe.local_route(shortcut, shortcut, moe.norm_in_route))
         moe.done.record()
     shortcut.record_stream(moe.side)
     local.record_stream(moe.side)
@@ -164,12 +164,12 @@ def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Ten
             start_paired_experts(moe.name)
         return local
     if not _use_side_stream(rows, moe.overlap_max_rows):
-        return moe.local_route(shortcut, shortcut)
+        return moe.local_route(shortcut, shortcut, moe.norm_in_route)
     # The join keeps the input live until the side stream finishes.
     moe.start.record()
     with torch.cuda.stream(moe.side):
         moe.start.wait()
-        result = moe.local_route(shortcut, shortcut)
+        result = moe.local_route(shortcut, shortcut, moe.norm_in_route)
         moe.done.record()
     shortcut.record_stream(moe.side)
     return result
@@ -197,7 +197,7 @@ def _join_inplace(
     if _use_late_fork(moe, rows):
         with torch.cuda.stream(moe.side):
             moe.start.wait()
-            local.copy_(moe.local_route(shortcut, shortcut))
+            local.copy_(moe.local_route(shortcut, shortcut, moe.norm_in_route))
             moe.done.record()
         shortcut.record_stream(moe.side)
         local.record_stream(moe.side)

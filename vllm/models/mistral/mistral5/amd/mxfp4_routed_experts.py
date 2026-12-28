@@ -4,6 +4,7 @@
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from weakref import WeakMethod
 
@@ -21,6 +22,25 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BL
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
 _PACKED_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+
+# (weight, eps, taken) of the RMSNorm a caller asked the decode route sum to apply.
+route_norm: ContextVar[tuple[torch.Tensor, float, list[bool]] | None] = ContextVar(
+    "mistral5_route_norm", default=None
+)
+
+
+@contextmanager
+def normalized_route_sum(weight: torch.Tensor, eps: float) -> Generator[list[bool]]:
+    """Let the decode experts called in this block return RMSNorm(sum) * weight.
+
+    Yields [taken], true once the experts applied the norm.
+    """
+    taken = [False]
+    token = route_norm.set((weight, eps, taken))
+    try:
+        yield taken
+    finally:
+        route_norm.reset(token)
 
 
 @contextmanager

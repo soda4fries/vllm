@@ -605,3 +605,28 @@ def test_flydsl_w2_skip_barriers(monkeypatch, tmp_path):
         elif op == "s_barrier":
             assert wait is not None and wait <= since, line
             since, wait = 0, None
+
+
+@requires_gfx950
+@pytest.mark.parametrize("tokens", [1, 4, 64, 128])
+def test_route_sum_norm_matches_sum_then_rms_norm(default_vllm_config, tokens):
+    """The fused route sum and latent norm give the bits of the two steps."""
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.models.mistral.mistral5.amd.mxfp4_prefill_gfx950 import (
+        compile_sum_top10,
+    )
+    from vllm.models.mistral.mistral5.amd.mxfp4_sum_norm_gfx950 import (
+        sum_top10_rms_norm,
+    )
+
+    torch.manual_seed(0)
+    norm = RMSNorm(768, eps=1e-6).cuda().to(torch.bfloat16)
+    norm.weight.data.normal_()
+    down = torch.randn(tokens * 10, 768, device="cuda")
+    ids, _ = _routes(tokens, skewed=False)
+    summed = torch.empty(tokens, 768, device="cuda", dtype=torch.bfloat16)
+    ptrs = (down.data_ptr(), ids.data_ptr(), summed.data_ptr())
+    compile_sum_top10()(*ptrs, tokens, torch.cuda.current_stream())
+    out = torch.empty_like(summed)
+    sum_top10_rms_norm(down, ids, norm.weight, norm.variance_epsilon, out)
+    assert torch.equal(out, norm(summed))

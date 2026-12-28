@@ -23,6 +23,9 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.mistral.mistral5.amd import moe_overlap_gfx950 as overlap_ops
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
+    normalized_route_sum,
+)
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 from vllm.utils.torch_utils import aux_stream
 
@@ -211,6 +214,11 @@ class MistralLatentMoE(nn.Module):
         # Set by the decoder layer for TP1 prefill, see pair_with_mixer.
         self.mixer_overlap = False
         self.side_lane: int | None = None
+        # At TP1 the forked route sum needs no reduction before the latent norm,
+        # so the decode experts apply the norm in their final launch.
+        self.norm_in_route = (
+            self.overlap and self.world_size == 1 and latent_size == 768
+        )
         if self.overlap:
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
@@ -252,11 +260,20 @@ class MistralLatentMoE(nn.Module):
         self,
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
+        normed: bool = False,
     ) -> torch.Tensor:
-        """Routed experts' latent output, unreduced when `overlap` is set."""
+        """Routed experts' latent output, unreduced when `overlap` is set.
+
+        With `normed` (TP1 only) the latent norm is applied too.
+        """
         router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-        return self.experts(routed_input, router_logits)
+        if not normed:
+            return self.experts(routed_input, router_logits)
+        norm = self.routed_expert_norm
+        with normalized_route_sum(norm.weight, norm.variance_epsilon) as taken:
+            routed = self.experts(routed_input, router_logits)
+        return routed if taken[0] else norm(routed)
 
     def fork(self, shortcut: torch.Tensor) -> torch.Tensor:
         """Start the routed experts on `shortcut`; pass the result as `local`."""
@@ -282,5 +299,7 @@ class MistralLatentMoE(nn.Module):
             routed = local
         if self.overlap:
             routed = tensor_model_parallel_all_reduce(routed)
-        routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
+        if local is None or not self.norm_in_route:
+            routed = self.routed_expert_norm(routed)
+        routed, _ = self.routed_expert_up_proj(routed)
         return routed, shared
