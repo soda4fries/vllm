@@ -29,6 +29,7 @@ from vllm.distributed.device_communicators.rocm_tp2_all_reduce import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.models.mistral.mistral5.amd import tp1_prefill_fork_gfx950 as tp1_fork
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -154,6 +155,8 @@ def start_paired_experts(name: str | None) -> None:
 def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Tensor:
     moe = _layer(name)
     rows = shortcut.shape[0]
+    if tp1_fork.active(moe, rows):
+        return tp1_fork.park(moe, shortcut)
     if _use_late_fork(moe, rows):
         # The join fills this buffer after the shared reduction is enqueued.
         return shortcut.new_empty((rows, latent))
@@ -194,6 +197,8 @@ def _join_inplace(
     # `local` is declared mutated so its consumers follow the side-stream wait.
     moe = _layer(name)
     rows = local.shape[0]
+    if tp1_fork.active(moe, rows):
+        return tp1_fork.finish(moe, local)
     if _use_late_fork(moe, rows):
         with torch.cuda.stream(moe.side):
             moe.start.wait()

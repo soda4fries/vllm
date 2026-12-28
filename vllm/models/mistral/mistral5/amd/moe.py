@@ -210,6 +210,8 @@ class MistralLatentMoE(nn.Module):
         # Routed experts that skip their reduction reduce in forward instead.
         self.overlap = overlap and self.experts.moe_config.skip_final_all_reduce
         self.tp2_shared = self.overlap and uses_wide_residual and tp2
+        # The decoder layer sets this beside a GDP mixer with a fused prefill.
+        self.scan_fork = False
         self.prefill_overlap = self.tp2_shared
         # Set by the decoder layer for TP1 prefill, see pair_with_mixer.
         self.mixer_overlap = False
