@@ -426,6 +426,10 @@ def test_rdna_draft_exact_norm_matches_native(width, rows, residual, weight_dtyp
 def test_rdna_draft_exact_norm_keeps_full_batch_rows():
     """Selected rows under batch_rows match the same rows of the full batch."""
     _require_rdna()
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("requires gfx1201")
     from vllm.models.mistral.mistral5.amd.mtp_exact_rdna import (
         batch_rows,
         rms_norm_exact,

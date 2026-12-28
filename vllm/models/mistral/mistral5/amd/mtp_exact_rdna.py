@@ -13,8 +13,8 @@ arithmetic in one launch and give aten's results bit for bit:
   and the number of rows;
 * every elementwise step uses the same FP32 operation and BF16 rounding.
 
-`batch_rows` makes a pass over selected rows use the block width of the full
-batch, so the selected rows match the rows of an unselected pass.
+On gfx1201, `batch_rows` makes a pass over selected rows use the block width
+of the full batch, so the selected rows match the rows of an unselected pass.
 """
 
 from collections.abc import Generator
@@ -27,12 +27,18 @@ import torch
 from vllm import ir
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
 _WARP = 32  # RDNA wave32: aten's at::cuda::warp_size()
 _MAX_THREADS = 512  # reduce_kernel<512, 1>
-# The largest gfx1201 verify batch (16 sequences with two drafts).
-_MAX_ROWS = 48
+_ON_GFX1201 = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx1201
+
+    _ON_GFX1201 = on_gfx1201()
+# gfx1201 verifies up to 16 sequences with two drafts; gfx1151 runs one sequence.
+_MAX_ROWS = 48 if _ON_GFX1201 else 4
 
 
 def _last_pow2(n: int) -> int:
@@ -171,7 +177,7 @@ _batch_rows: ContextVar[int | None] = ContextVar("mistral5_batch_rows", default=
 
 @contextmanager
 def batch_rows(rows: int | None) -> Generator[None]:
-    token = _batch_rows.set(rows)
+    token = _batch_rows.set(rows if _ON_GFX1201 else None)
     try:
         yield
     finally:
