@@ -282,3 +282,17 @@ def install(draft: torch.nn.Module) -> None:
             module.forward = partial(_norm_forward, module)
         elif isinstance(module, ClampedReLU2FeedForward):
             module.activation = clamped_relu2_exact
+
+
+def warmup(device: torch.device) -> None:
+    """Compile the draft's row and width specializations before serving."""
+    for width in (768, 3072):
+        x = torch.zeros((4, width), device=device, dtype=torch.bfloat16)
+        for dtype in (torch.bfloat16, torch.float32):
+            weight = torch.ones(width, device=device, dtype=dtype)
+            for rows in range(1, 5):
+                # aten's reduction tree depends on both width and row count.
+                rms_norm_exact(x[:rows], weight, 1e-5)
+                rms_norm_exact(x[:rows], weight, 1e-5, x[:rows])
+    # The activation length is a runtime argument.
+    clamped_relu2_exact(x, 16.0)

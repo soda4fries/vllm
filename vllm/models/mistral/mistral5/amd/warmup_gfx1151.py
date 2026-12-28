@@ -20,6 +20,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.worker.gpu.warmup import (
+    _cap_num_warmup_reqs,
     _fixed_draft_counts,
     _num_draft_slots,
     _run_step,
@@ -149,40 +150,51 @@ def _run_prompts(worker: "Worker") -> int:
     budget = min(
         runner.max_num_tokens - _num_draft_slots(runner), runner.max_model_len - 1
     )
-    cases = [(0, n) for n in _WIDTHS if n <= budget]
+    if budget < max(_WIDTHS):
+        raise RuntimeError("Mistral 5 gfx1151 warmup needs the 8K prefill budget")
+    cases = [(0, n) for n in _WIDTHS]
     if depth == 1:
-        cases += [case for case in _MTP1_MIXED if case[0] < runner.max_num_reqs]
-    done = 0
+        cases += _MTP1_MIXED
     for i, (num_decodes, total) in enumerate(cases):
         batch = _Batch(worker, f"_ml5_warmup_{i}")
         decodes = [f"{batch.name}_decode_{j}_" for j in range(num_decodes)]
         prompt = f"{batch.name}_prompt_"
         prompt_len = total - num_decodes * dql
         # Decoding requests hold eight-token contexts, as short chats do.
-        if not batch.fits({**dict.fromkeys(decodes, 8 + dql), prompt: prompt_len}):
-            continue
+        if num_decodes >= runner.max_num_reqs or not batch.fits(
+            {**dict.fromkeys(decodes, 8 + dql), prompt: prompt_len}
+        ):
+            raise RuntimeError(
+                f"Mistral 5 gfx1151 warmup cannot run {num_decodes}/{total}"
+            )
         if decodes:
             batch.step(dict.fromkeys(decodes, 8), {})
         # With MTP1 the server returns every prompt logprob of short prompts.
         logprobs = 0 if depth == 1 and prompt_len <= 32 else None
         batch.step({prompt: prompt_len}, dict.fromkeys(decodes, True), logprobs)
         batch.finish()
-        done += 1
-    return done
+    return len(cases)
 
 
 def _run_drain(worker: "Worker") -> int:
     runner = worker.model_runner
     depth = runner.vllm_config.num_scheduled_spec_tokens
+    dql = 1 + depth
     steps = _drain_steps(depth)
     batch = _Batch(worker, "_ml5_warmup_drain")
-    req_ids = [f"{batch.name}_{j}_" for j in range(len(steps[0]))]
-    if len(req_ids) > runner.max_num_reqs:
-        return 0
-    if not batch.fits(dict.fromkeys(req_ids, 2 + depth + len(steps) * (1 + depth))):
-        return 0
+    # The serving batch first verifies full windows, then drains.
+    num_tokens = dql + 1 + (1 + len(steps)) * dql
+    per_req = [batch.block_count(num_tokens, group) for group in batch.groups]
+    num_reqs = min(
+        _cap_num_warmup_reqs(runner, runner.max_num_reqs, dql + 1),
+        batch.blocks.num_reqs_fitting(per_req),
+    )
+    req_ids = [f"{batch.name}_{j}_" for j in range(num_reqs)]
+    if len(steps[0]) > num_reqs or not batch.fits(dict.fromkeys(req_ids, num_tokens)):
+        raise RuntimeError("Insufficient capacity for the Mistral 5 gfx1151 warmup")
     # Prompts one token longer than a verify window stay prefills.
-    batch.step(dict.fromkeys(req_ids, 2 + depth), {})
+    batch.step(dict.fromkeys(req_ids, dql + 1), {})
+    batch.step({}, dict.fromkeys(req_ids, True))
     for flags in steps:
         batch.step({}, dict(zip(req_ids, flags)))
     batch.finish()
@@ -191,6 +203,7 @@ def _run_drain(worker: "Worker") -> int:
 
 def warmup(worker: "Worker") -> None:
     """Run the gfx1151 serving shapes of a one-rank Mistral 5 server."""
+    from vllm.models.mistral.mistral5.amd import mtp_exact_rdna
     from vllm.models.mistral.mistral5.amd.gdp import MistralGDPAttention
     from vllm.platforms import current_platform
     from vllm.v1.attention.backends.mla.indexer import (
@@ -214,8 +227,11 @@ def warmup(worker: "Worker") -> None:
     runner.kv_connector.set_disabled(True)
     try:
         with _fixed_draft_counts(runner):
+            drain = 0
+            if config.num_scheduled_spec_tokens:
+                mtp_exact_rdna.warmup(runner.device)
+                drain = _run_drain(worker)
             prompts = _run_prompts(worker)
-            drain = _run_drain(worker) if config.num_scheduled_spec_tokens else 0
     finally:
         runner.kv_connector.set_disabled(False)
     logger.info("Warmed %d gfx1151 prompt shapes and %d verify batches", prompts, drain)
