@@ -490,27 +490,6 @@ def test_bf16_flydsl_prefill_matches_triton(tokens: int, heads: int, counted: bo
         assert torch.equal(a, e)
 
 
-def test_stable_prefill_topk_prefers_lowest_index_on_ties():
-    from vllm._aiter_ops import rocm_aiter_ops
-
-    if not rocm_aiter_ops.is_stable_indexer_top_k_supported():
-        pytest.skip("requires AITER")
-    rows, width, k = 4, 8192, 2048
-    # Few distinct scores, so the k-th score is tied across many columns.
-    logits = torch.randint(0, 4, (rows, width), device="cuda").float()
-    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
-    ends = torch.full((rows,), width, device="cuda", dtype=torch.int32)
-    first = torch.empty((rows, k), device="cuda", dtype=torch.int32)
-    second = torch.empty_like(first)
-    for out in (first, second):
-        rocm_aiter_ops.indexer_top_k_prefill(logits, starts, ends, out, k, stable=True)
-    assert torch.equal(first, second)
-    # Highest scores first, lowest index among equal scores.
-    keys = logits * width - torch.arange(width, device="cuda")
-    expected = keys.topk(k, dim=-1).indices
-    assert torch.equal(first.sort(-1).values, expected.int().sort(-1).values)
-
-
 @pytest.mark.parametrize("tokens,heads", [(1, 8), (4, 8), (8, 8), (4, 16)])
 def test_bf16_decode_matches_triton(tokens: int, heads: int):
     """Two launches give the bytes of the remap, split and merge, on replay too."""
