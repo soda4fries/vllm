@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Focused tests for the ROCm Mistral 5 Gated DeltaProduct path."""
 
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.models.mistral.mistral5.amd import gdp
+from vllm.models.mistral.mistral5.amd import gdp, gdp_decode, gdp_decode_block
 from vllm.platforms import current_platform
 
 needs_rocm = pytest.mark.skipif(
@@ -133,36 +133,72 @@ def test_prefill_packed_householder(updates: int, qk_heads: int) -> None:
 
 @needs_rocm
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(("updates", "qk_heads"), [(1, 2), (3, 1), (3, 2)])
 @pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize(
+    ("kernel", "value_rows"),
+    [
+        *[(gdp_decode, rows) for rows in (2, 8, 32, 64)],
+        *[(gdp_decode_block, rows) for rows in (16, 64)],
+    ],
+)
 @torch.inference_mode()
 def test_decode_updates_padded_pool(
-    state_dtype: torch.dtype, speculative: bool
+    monkeypatch: pytest.MonkeyPatch,
+    state_dtype: torch.dtype,
+    updates: int,
+    qk_heads: int,
+    speculative: bool,
+    kernel: ModuleType,
+    value_rows: int,
 ) -> None:
-    offsets = [0, 3, 5, 5] if speculative else [0, 1, 2, 2]
-    rows = [[1, 4, 5], [2, 3, 6], [0, 0, 0]] if speculative else [[1], [2], [0]]
-    accepted = [2, 3, 1] if speculative else None
+    monkeypatch.setattr(kernel, "_value_rows_per_program", lambda *_: value_rows)
+    # The third window has tokens but no state slot; the last one is empty.
+    if speculative:
+        offsets = [0, 3, 5, 6, 6]
+        rows = [[1, 4, 5], [2, 3, 6], [0, 0, 0], [0, 0, 0]]
+        accepted = [2, 3, 1, 1]
+    else:
+        offsets, rows, accepted = [0, 1, 2, 3, 3], [[1], [2], [0], [0]], None
     tokens = offsets[-1] + 2
-    inputs = _inputs(tokens, updates=3, qk_heads=1, v_heads=2)
+    q, k, v, _, _ = _inputs(tokens, updates, qk_heads, v_heads=2)
+    logits = 4 * torch.randn(tokens, 2 + 2 * updates, device="cuda").bfloat16()
+    logits[0, :2] = torch.tensor([-15.0, 30.0])  # both ends of the softplus
+    decay, beta_logits = logits[:, :2], logits[:, 2:].unflatten(-1, (2, updates))
+    a_log = torch.tensor([-1.0, -4.0], device="cuda")
+    dt_bias = torch.tensor([-1.0, -0.5], device="cuda")
+    lower_bound = -0.5 if updates == 1 else None
+    g = gdp.compute_log_decay(a_log, decay, dt_bias, lower_bound)
+    inputs = (q, k, v, g, beta_logits.float().sigmoid())
     # Simulate page padding: the pool rows are separated by an unused interval.
     backing = 0.05 * torch.randn(16, 2, 64, 128, device="cuda", dtype=state_dtype)
     original = backing.clone()
     pool = backing[::2]
-    output = gdp.gated_delta_net_decode(
-        *inputs,
+    output = torch.full((tokens, 2, 64), torch.nan, dtype=torch.bfloat16, device="cuda")
+    kernel.gated_delta_net_decode(
+        q,
+        k,
+        v,
+        decay,
+        beta_logits,
+        a_log,
+        dt_bias,
+        lower_bound,
         pool,
         torch.tensor(rows, device="cuda", dtype=torch.int32),
         torch.tensor(offsets, device="cuda", dtype=torch.int32),
         None
         if accepted is None
         else torch.tensor(accepted, device="cuda", dtype=torch.int32),
+        output,
     )
 
     expected = original.clone()
     expected_output = torch.zeros_like(output.float())
     for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
-        if start == end:
-            continue
         read_slot = rows[i][0 if accepted is None else accepted[i] - 1]
+        if start == end or not read_slot:
+            continue
         out, snapshots = _reference_window(
             *(x[start:end] for x in inputs), original[2 * read_slot]
         )

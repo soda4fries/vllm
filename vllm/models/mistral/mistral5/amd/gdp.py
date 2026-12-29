@@ -30,10 +30,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.third_party.flash_linear_attention.ops import (
-    chunk_gated_delta_rule,
-    fused_recurrent_gated_delta_rule,
-)
+from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
@@ -49,6 +46,8 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.kv_cache_interface import MambaSpec
+
+from .gdp_decode import gated_delta_net_decode
 
 
 def compute_log_decay(
@@ -154,48 +153,6 @@ def gated_delta_net_prefill(
     )
     assert final_state is not None
     return output[0, updates - 1 :: updates], final_state
-
-
-def gated_delta_net_decode(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    ssm_state: torch.Tensor,
-    state_indices: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    num_accepted_tokens: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Process ragged decode windows and store each token's state in its slot.
-
-    Each window starts at slot `num_accepted_tokens - 1` (or slot zero in its
-    block table when not speculating). Rows beyond the packed offsets are zero.
-    """
-    tokens, heads, updates, value_dim = v.shape
-    if not tokens or not state_indices.size(0):
-        return q.new_zeros(tokens, heads, value_dim)
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
-    # Reuse the token's slot for each step; the last update leaves its snapshot.
-    # The recurrent op supports padded pool strides and must update the original.
-    output, _ = fused_recurrent_gated_delta_rule(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        initial_state=ssm_state,
-        inplace_final_state=True,
-        cu_seqlens=query_start_loc * updates,
-        ssm_state_indices=state_indices.repeat_interleave(updates, dim=1),
-        num_accepted_tokens=(
-            None if num_accepted_tokens is None else num_accepted_tokens * updates
-        ),
-        use_qk_l2norm_in_kernel=True,
-    )
-    output = output[0, updates - 1 :: updates]
-    live = torch.arange(tokens, device=q.device) < query_start_loc[-1]
-    return output.masked_fill(~live[:, None, None], 0)
 
 
 class MistralGDPAttention(GatedDeltaNetAttention):
@@ -333,13 +290,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             ),
         )
 
-    def _gates(self, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _split_gates(
+        self, gate_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         decay, beta = gate_logits.split(
             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
         )
+        return decay, beta.unflatten(-1, (self.local_v_heads, self.num_householder))
+
+    def _gates(self, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        decay, beta = self._split_gates(gate_logits)
         g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
         # Sigmoid on BF16 would round large update strengths up to one.
-        beta = beta.unflatten(-1, (self.local_v_heads, self.num_householder))
         return g, beta.float().sigmoid()
 
     def _conv_state_and_weight(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -356,10 +318,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         gate_logits: torch.Tensor,
         slots: torch.Tensor,
         starts: torch.Tensor,
-        accepted: torch.Tensor | None = None,
+        accepted: torch.Tensor | None,
+        output: torch.Tensor,
         *,
         convolve: bool = True,
-    ) -> torch.Tensor:
+    ) -> None:
         if convolve:
             conv_state, conv_weight = self._conv_state_and_weight()
             mixed_qkv = causal_conv1d_update(
@@ -374,9 +337,21 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 out=torch.empty_like(mixed_qkv),
             )
         q, k, v = self._split_qkv(mixed_qkv)
-        g, beta = self._gates(gate_logits)
-        return gated_delta_net_decode(
-            q, k, v, g, beta, self.kv_cache[1], slots, starts, accepted
+        decay, beta_logits = self._split_gates(gate_logits)
+        gated_delta_net_decode(
+            q,
+            k,
+            v,
+            decay,
+            beta_logits,
+            self.A_log,
+            self.dt_bias,
+            self.decay_lower_bound,
+            self.kv_cache[1],
+            slots,
+            starts,
+            accepted,
+            output,
         )
 
     def _forward_non_spec(
@@ -390,7 +365,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         starts = metadata.non_spec_query_start_loc
         assert slots is not None and starts is not None
         if not metadata.num_prefills:
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots[:, None], starts))
+            self._decode(mixed_qkv, gate_logits, slots[:, None], starts, None, output)
             return
 
         prefill_slots = metadata.prefill_state_indices
@@ -418,11 +393,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         ).transpose(0, 1)
         if num_decodes:
             decode_qkv = mixed_qkv if separate_conv else mixed_conv
-            output[:num_decodes] = self._decode(
+            self._decode(
                 decode_qkv[:num_decodes],
                 gate_logits[:num_decodes],
                 slots[:num_decodes, None],
                 starts[: num_decodes + 1],
+                None,
+                output[:num_decodes],
                 convolve=separate_conv,
             )
 
@@ -484,15 +461,24 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert slots is not None and starts is not None and accepted is not None
         if not has_non_spec:
             # Keep full padded shapes for graph replay; offsets bound real work.
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots, starts, accepted))
+            self._decode(mixed_qkv, gate_logits, slots, starts, accepted, output)
             return
 
         spec_rows = metadata.spec_token_indx
         non_spec_rows = metadata.non_spec_token_indx
         assert spec_rows is not None and non_spec_rows is not None
-        output[spec_rows] = self._decode(
-            mixed_qkv[spec_rows], gate_logits[spec_rows], slots, starts, accepted
+        spec_output = output.new_empty(
+            len(spec_rows), self.local_v_heads, self.head_v_dim
         )
+        self._decode(
+            mixed_qkv[spec_rows],
+            gate_logits[spec_rows],
+            slots,
+            starts,
+            accepted,
+            spec_output,
+        )
+        output[spec_rows] = spec_output
         non_spec_output = output.new_empty(
             len(non_spec_rows), self.local_v_heads, self.head_v_dim
         )
