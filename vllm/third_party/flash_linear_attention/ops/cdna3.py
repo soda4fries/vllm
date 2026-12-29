@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-launch CDNA3 configs for the shared GDN prefill kernels."""
+"""Per-launch CDNA3 configs for the shared GDN prefill kernels, and the CDNA4
+config of `chunk_delta_h`."""
 
 from typing import Any
 
@@ -17,7 +18,7 @@ from vllm.utils.platform_utils import num_compute_units
 
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from .chunk_o import chunk_fwd_kernel_o
-from .utils import FLA_CHUNK_SIZE
+from .utils import FLA_CHUNK_SIZE, is_cdna3
 from .wy_fast import recompute_w_u_fwd_kernel
 
 
@@ -186,26 +187,30 @@ def recompute_w_u_fwd_cdna3(
 _FWD_H_CDNA3 = triton.Config(
     {"BV": 32, "matrix_instr_nonkdim": 16, "waves_per_eu": 2}, num_warps=8, num_stages=2
 )
+# Each program walks its sequence's chunks serially, so a narrow tile, which
+# spreads the state over more programs, wins while the grid fits the CUs.
+_FWD_H_CDNA4 = triton.Config({"BV": 16}, num_warps=4, num_stages=3)
+_FWD_H_TUNED = _FWD_H_CDNA3 if is_cdna3 else _FWD_H_CDNA4
 _FWD_H_PICK: dict[tuple, triton.Config] = {}
 _FWD_H_TUNER = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
-_fwd_h_kernel_cdna3 = _untuned(chunk_gated_delta_rule_fwd_kernel_h_blockdim64)
+_fwd_h_kernel_cdna = _untuned(chunk_gated_delta_rule_fwd_kernel_h_blockdim64)
 
 
-def _fwd_h_cdna3_config(
+def _fwd_h_config(
     V: int, num_seq_heads: int, device: int, key: tuple
 ) -> triton.Config | None:
     # None on the first call per key, which tunes the stock autotuner as on main.
     pick = _FWD_H_PICK.get(key)
     if pick is None:
         return None
-    # Never slower than a stock BV=32 pick, whatever the grid size.
-    if pick.kwargs["BV"] == _FWD_H_CDNA3.kwargs["BV"]:
-        return _FWD_H_CDNA3
-    programs = triton.cdiv(V, _FWD_H_CDNA3.kwargs["BV"]) * num_seq_heads
-    return _FWD_H_CDNA3 if programs <= num_compute_units(device) else pick
+    # Never slower than a stock pick of the same BV, whatever the grid size.
+    if pick.kwargs["BV"] == _FWD_H_TUNED.kwargs["BV"]:
+        return _FWD_H_TUNED
+    programs = triton.cdiv(V, _FWD_H_TUNED.kwargs["BV"]) * num_seq_heads
+    return _FWD_H_TUNED if programs <= num_compute_units(device) else pick
 
 
-def chunk_gated_delta_rule_fwd_h_cdna3(
+def chunk_gated_delta_rule_fwd_h_cdna(
     grid: Any, args: dict[str, Any], num_seq_heads: int
 ) -> None:
     k = args["k"]
@@ -219,14 +224,14 @@ def chunk_gated_delta_rule_fwd_h_cdna3(
         args["h0"] is None,
         args["checkpoint_state"] is None,
     )
-    cfg = _fwd_h_cdna3_config(args["V"], num_seq_heads, k.device.index, key)
+    cfg = _fwd_h_config(args["V"], num_seq_heads, k.device.index, key)
     if cfg is not None:
-        _fwd_h_kernel_cdna3[grid](**args, **cfg.all_kwargs())
+        _fwd_h_kernel_cdna[grid](**args, **cfg.all_kwargs())
         return
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
     _FWD_H_PICK[key] = _FWD_H_TUNER.best_config
     # The next launch for this key may use it, so compile it now.
-    _fwd_h_kernel_cdna3.warmup(grid=grid, **args, **_FWD_H_CDNA3.all_kwargs())
+    _fwd_h_kernel_cdna.warmup(grid=grid, **args, **_FWD_H_TUNED.all_kwargs())
 
 
 def register_gdn_prefill_warmup(

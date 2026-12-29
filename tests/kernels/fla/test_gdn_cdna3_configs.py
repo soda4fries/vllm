@@ -67,7 +67,7 @@ FWD_H = TunedKernel(
             chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64
         ).configs
     ),
-    picker="_fwd_h_cdna3_config",
+    picker="_fwd_h_config",
 )
 KKT = TunedKernel(
     name="chunk_scaled_dot_kkt",
@@ -242,7 +242,7 @@ def fwd_h_choice(monkeypatch, stock_pick, V: int, num_seq_heads: int):
     """Config chunk_delta_h launches once the stock autotuner picked `stock_pick`."""
     key = ("test",)
     monkeypatch.setattr(cdna3, "_FWD_H_PICK", {key: stock_pick})
-    return cdna3._fwd_h_cdna3_config(V, num_seq_heads, 0, key)
+    return cdna3._fwd_h_config(V, num_seq_heads, 0, key)
 
 
 @pytest.mark.parametrize("V", [128, 129])
