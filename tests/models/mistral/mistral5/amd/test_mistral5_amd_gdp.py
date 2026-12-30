@@ -177,8 +177,9 @@ def test_decode_updates_padded_pool(
 
 
 @needs_rocm
+@pytest.mark.parametrize("heads", [12, 24])  # Nano at TP2 and TP1
 @torch.inference_mode()
-def test_decode_four_slot_history() -> None:
+def test_decode_four_slot_history(heads: int) -> None:
     """Ragged MTP3 must preserve every snapshot, including after rejection."""
     from vllm.platforms.rocm import get_cdna_version
 
@@ -193,11 +194,11 @@ def test_decode_four_slot_history() -> None:
     starts = torch.tensor([0, 4, 5, 8, 10, 10], dtype=torch.int32, device=device)
     slots = torch.arange(1, 17, device=device, dtype=torch.int32).view(4, 4)
     slots = F.pad(slots, (0, 1, 0, 1))
-    pool = 0.05 * torch.randn(34, 24, 64, 128, device=device)
+    pool = 0.05 * torch.randn(34, heads, 64, 128, device=device)
     reference = pool.clone()
     for counts in ([4, 3, 2, 1, 1], [2, 1, 3, 2, 1]):
         accepted = torch.tensor(counts, device=device, dtype=torch.int32)
-        inputs = _inputs(12, updates=3, qk_heads=24, v_heads=24)
+        inputs = _inputs(12, updates=3, qk_heads=heads, v_heads=heads)
         # The fifth column is never selected. Keeping it uses the general
         # expanded recurrence with the same inputs and padded state stride.
         expected = gdp.gated_delta_net_decode(

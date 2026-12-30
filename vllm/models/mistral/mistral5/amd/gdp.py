@@ -191,7 +191,8 @@ def gated_delta_net_decode(
     if (
         _USE_NANO_DECODE
         and num_accepted_tokens is not None
-        and (heads, updates, value_dim) == (24, 3, 64)
+        and heads in (12, 24)  # TP2 and TP1
+        and (updates, value_dim) == (3, 64)
         and 1 <= windows <= 128
         and state_indices.shape == (windows, 4)
         and query_start_loc.shape == (windows + 1,)
