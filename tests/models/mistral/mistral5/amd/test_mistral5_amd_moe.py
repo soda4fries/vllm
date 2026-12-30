@@ -372,25 +372,29 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
 
 
-def test_nano_mxfp4_tile_selection(monkeypatch):
+@pytest.mark.parametrize("intermediate", [2048, 4096])  # Nano at TP2 and TP1
+def test_nano_mxfp4_tile_selection(monkeypatch, intermediate):
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
-    shape = (512, 10, 768, 4096)
+    shape = (512, 10, 768, intermediate)
     assert _expert_gemm_config(64, *shape) == (16, 32, 256, 2)
     assert _expert_gemm_config(65, *shape) == (32, 128, 256, 4)
     assert _expert_gemm_config(8193, *shape) == (32, 64, 128, 4)
-    assert _expert_gemm_config(64, 512, 10, 768, 2048) == (16, 64, 128, 4)
+    assert _expert_gemm_config(64, 512, 10, 768, 1024) == (16, 64, 128, 4)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     assert _expert_gemm_config(65, *shape) == (16, 64, 128, 4)
 
 
+@pytest.mark.parametrize("intermediate", [2048, 4096])
 @pytest.mark.parametrize("tokens", [1, 64, 65])
-def test_nano_mxfp4_tiles_match_default(workspace_init, monkeypatch, tokens):
+def test_nano_mxfp4_tiles_match_default(
+    workspace_init, monkeypatch, tokens, intermediate
+):
     if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     torch.manual_seed(42)
-    hidden, intermediate, topk = 768, 4096, 10
+    hidden, topk = 768, 10
     # Route only to the first 11 experts. Slicing off unused experts selects
     # the default tiles without duplicating weights or changing the problem.
     live = topk + 1

@@ -156,14 +156,13 @@ def _expert_gemm_config(
     if envs.VLLM_BATCH_INVARIANT:
         return 16, 64, 128, 4
 
-    # Both Nano TP1 reductions are multiples of 256. Use half as many K
-    # iterations and expose more thread blocks at small token counts.
-    if (num_experts, topk, hidden, intermediate) == (
-        512,
-        10,
-        768,
-        4096,
-    ) and tokens <= 8192:
+    # Both Nano reductions are multiples of 256 at TP1 and TP2. Use half as many
+    # K iterations and expose more thread blocks at small token counts.
+    if (
+        (num_experts, topk, hidden) == (512, 10, 768)
+        and intermediate in (2048, 4096)
+        and tokens <= 8192
+    ):
         return (16, 32, 256, 2) if tokens <= 64 else (32, 128, 256, 4)
 
     return (16 if tokens <= 64 else 32), 64, 128, 4
